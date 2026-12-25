@@ -281,7 +281,7 @@
       }
     },
     "linkify-it": {
-      "version": "6.1.0",
+      "version": "6.1.2",
       "license": "MIT",
       "notices": {
         "LICENSE": "95e3f7f0e81e9b4940cdfaa1956aaff5e4dfd2fb1565041e7c78eb9a606f23e3"
@@ -295,7 +295,7 @@
       }
     },
     "markdown-it": {
-      "version": "15.0.3",
+      "version": "15.1.1",
       "license": "MIT",
       "notices": {
         "LICENSE": "792c48c5a849a15fdf9e37e8bcf9e6d1dd13b32b46c642a748a0a46a9919d473"

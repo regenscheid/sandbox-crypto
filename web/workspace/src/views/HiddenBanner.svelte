@@ -4,16 +4,16 @@
      and, with `links` (beside a rendering), every link address, title and reference
      definition a rendering shows only on hover or not at all, and what else it hides:
      math that draws nothing, references to hidden characters, a code fence's words after
-     its language. A plain link, whose address alone shows on hover, folds into a closed
-     list; when the text hides nothing else the banner is just that list. Nothing when the
-     text hides nothing. With `quiet`, for a whole rendered
-     document: shown only when it hides something, a link's address being in plain view
-     on hover; it lists every link only for a short text, and otherwise only the links
-     with a title, which the rendering hides. A screen reader is told of a banner as it
-     appears, unless `announced` is off: in the conversation, whose log reads out what is
-     new in it, and which adds earlier messages without a word. -->
+     its language; or, when the text could not be checked, that this is not known. A plain
+     link, whose address alone shows on hover, folds into a closed list; when the text hides
+     nothing else the banner is just that list. Nothing when the text hides nothing. With
+     `quiet`, for a whole rendered document: shown only when it hides something, a link's
+     address being in plain view on hover; it lists every link only for a short text, and
+     otherwise only the links with a title, which the rendering hides. A screen reader is
+     told of a banner as it appears, unless `announced` is off: in the conversation, whose
+     log reads out what is new in it, and which adds earlier messages without a word. -->
 <script lang="ts">
-  import { linksIn, plainLink, renderingHides, type FoundLink } from '../lib/approval';
+  import { besideRendering, plainLink, type FoundLink } from '../lib/approval';
   import { hiddenPlaces, visible } from '../lib/text';
 
   let {
@@ -25,11 +25,15 @@
   /** Longer than this, a quiet banner leaves out the links without a title. */
   const SHORT = 4000;
   const places = $derived(hiddenPlaces(text));
-  const all = $derived(links || quiet ? linksIn(text) : []);
+  const beside = $derived(links || quiet ? besideRendering(text) : null);
+  const all = $derived(beside?.links ?? []);
   const titled = $derived(all.filter((link) => link.title !== ''));
-  const hides = $derived(links || quiet ? renderingHides(text) : []);
-  const hiding = $derived(places.length > 0 || hides.length > 0 || titled.length > 0);
-  const shown = $derived(quiet ? hiding : places.length > 0 || all.length > 0 || hides.length > 0);
+  const hides = $derived(beside?.hides ?? []);
+  const unchecked = $derived(beside?.unchecked ?? null);
+  const hiding = $derived(
+    places.length > 0 || hides.length > 0 || titled.length > 0 || unchecked !== null,
+  );
+  const shown = $derived(hiding || (!quiet && all.length > 0));
   const found = $derived(quiet && text.length > SHORT ? titled : all);
   const plain = $derived(links && !quiet ? all.filter(plainLink) : []);
   const misleading = $derived(links && !quiet ? all.filter((link) => !plainLink(link)) : []);
@@ -79,6 +83,9 @@
         {/each}
         {#if places.length > listed.length}<li>and {places.length - listed.length} more</li>{/if}
       </ul>
+    {/if}
+    {#if unchecked !== null}
+      <p>What the rendering hides is not known: the text could not be checked ({unchecked}).</p>
     {/if}
     {#if hides.length > 0}
       <p>What the rendering hides:</p>

@@ -6,7 +6,7 @@
      with every link address, title and reference definition the rendering would hide.
      Only text, never HTML, outside the Markdown component's preview. -->
 <script lang="ts">
-  import { linksIn, renderingHides, textDiff } from '../lib/approval';
+  import { besideRendering, textDiff } from '../lib/approval';
   import Markdown from '../lib/Markdown.svelte';
   import { blankRun, chipped, codePoint, parts, visible } from '../lib/text';
 
@@ -22,9 +22,11 @@
       'from others, each shown as its code point below.',
   );
   const blanks = $derived(blankRun(text));
-  const hides = $derived(renderingHides(text));
+  const beside = $derived(besideRendering(text, preview));
+  const hides = $derived(beside.hides);
+  const unchecked = $derived(beside.unchecked);
   const changes = $derived(before === null ? null : textDiff(before, text));
-  const links = $derived(preview ? linksIn(text) : []);
+  const links = $derived(beside.links);
 </script>
 
 <div class="approval">
@@ -34,6 +36,11 @@
   {#if blanks !== null}
     <p role="alert" class="banner">
       More than two blank lines in a row from line {blanks}: read on to the end.
+    </p>
+  {/if}
+  {#if unchecked !== null}
+    <p role="alert" class="banner">
+      What a rendering of this text hides is not known: it could not be checked ({unchecked}).
     </p>
   {/if}
   {#if hides.length > 0}

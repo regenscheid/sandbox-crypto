@@ -83,6 +83,33 @@ def test_unicode_tables_and_exact_math_positions(case: dict[str, Any]) -> None:
         )
 
 
+def _written(parts: list[Any]) -> str:
+    """A limit case's text: strings, and lists of parts that end with how often they repeat."""
+    return "".join(
+        part if isinstance(part, str) else _written(part[:-1]) * part[-1] for part in parts
+    )
+
+
+@pytest.mark.parametrize("case", _cases("limits.fixtures.json"), ids=lambda case: case["name"])
+def test_texts_at_the_browsers_limits(case: dict[str, Any]) -> None:
+    # Every reference is a link here, past the browser's limit too: the blocks are the same,
+    # but a formula in its label is none here. A table fills in cells up to a limit of its
+    # own, so the blocks can differ (LD-9).
+    parsed = parse(_written(case["text"]))
+    blocks = [[block.kind, block.depth, *block.lines] for block in parsed.blocks]
+    assert blocks == case.get("server", case.get("blocks"))
+    formulas = [[span.block, span.kind, span.tex] for span in parsed.spans]
+    assert formulas == case.get("math", {"server": []})["server"]
+    found = [
+        kind
+        for block in parsed.blocks
+        for inline in block.inlines
+        for _, _, kind in inline.excluded
+    ]
+    # A link leaves out two ranges, its opening bracket and all after its text.
+    assert found.count("link") // 2 + found.count("image") == case["links"]["server"]
+
+
 def test_the_shared_cases_cover_the_profile() -> None:
     # LD-F2 lists what the cases must cover; the names say where.
     names = " ".join(case["name"] for case in _cases("documents.fixtures.json"))
@@ -95,6 +122,7 @@ def test_the_shared_cases_cover_the_profile() -> None:
         "nested containers",
         "labelled equation",
         "raw HTML",
+        "no-break space",
     ):
         assert construct in names
 

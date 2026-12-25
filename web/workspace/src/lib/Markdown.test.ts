@@ -147,6 +147,18 @@ describe('links', () => {
     expect(out).toContain('href="mailto:someone@example.org"');
   });
 
+  it('finds a definition whatever white space the labels hold, as the server does', () => {
+    // Text pasted from a web page or a PDF has no-break spaces.
+    const out = html(
+      'See [Table\u00a01], [the bound][\u00a0table  1\u3000] and [Table2].\n\n' +
+        '[Table 1]: https://example.org/t\n[Table 2]: https://example.org/u',
+    );
+    expect(count(out, /href="https:\/\/example\.org\/t"/g)).toBe(2);
+    expect(out).toContain('and [Table2].');
+    // One of white space alone names nothing, so its line is text, not a hidden definition.
+    expect(html('[\u00a0]: https://example.org/t')).toContain('https://example.org/t');
+  });
+
   it('leaves bare addresses as text', () => {
     expect(html('see https://example.org/page')).not.toContain('<a ');
   });

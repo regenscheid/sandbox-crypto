@@ -2,8 +2,10 @@
 """GFM tables from markdown-it-py 4.2.0, with JavaScript row/cell trimming.
 
 Ported from markdown_it/rules_block/table.py of executablebooks/markdown-it-py
-v4.2.0. The injected trim matches markdown-it 15.0.2's String.prototype.trim;
-inline line maps and the 65,536 autocompleted-cell limit remain upstream's.
+v4.2.0. The injected trim matches the browser's markdown-it (15.1.1), which uses
+String.prototype.trim; inline line maps and the 65,536 autocompleted-cell limit of
+each table remain upstream's, where the browser has 100,000 for a whole document
+(docs/TABLE-PARSER-PARITY.md).
 Names use this repository's style; the unused enclosing-pipes regex is omitted.
 
 Upstream licenses (including markdown-it, on which the Python rule is based):
