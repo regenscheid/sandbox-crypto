@@ -930,6 +930,29 @@ def test_comment_times_come_from_the_injected_clock(store: DocumentStore) -> Non
     assert [entry["created_at"] for entry in thread["entries"]] == [1234.5]
 
 
+@pytest.mark.parametrize("end", ["\n", "\r\n", "\r"], ids=["lf", "crlf", "cr"])
+def test_a_comment_whose_lines_end_in_carriage_returns_is_kept(
+    store: DocumentStore, end: str
+) -> None:
+    """A comment keeps the line ends it was sent, carriage returns among them, and is
+    parsed as sent, where a document's text has line feeds made for it first."""
+    annotations = Annotations(store)
+    body = f"> | a |{end}> | - |{end}>"
+    made = annotations.change(
+        "p",
+        "ff",
+        {
+            "action": "create",
+            "anchor": {"revision": 1, "block": "b2"},
+            "body": body,
+            "operation_id": f"returns-{len(end)}",
+        },
+        USER,
+    )
+    thread = annotations.read_thread("p", "ff", made["thread_id"])
+    assert [entry["body"] for entry in thread["entries"]] == [body]
+
+
 DELEGATED = Author(kind="agent", session_id="a", run_id="run-d", role="delegated", model="m")
 
 

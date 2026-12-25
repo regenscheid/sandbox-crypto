@@ -111,12 +111,25 @@ def test_texts_at_the_browsers_limits(case: dict[str, Any]) -> None:
 
 
 @pytest.mark.parametrize("last", [">", "> ", "\t>", "  >"])
-def test_a_text_may_end_in_an_empty_line_of_a_quote(last: str) -> None:
+@pytest.mark.parametrize("ends", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_a_text_may_end_in_an_empty_line_of_a_quote(last: str, ends: str) -> None:
     """In a chat message or a comment too, which have no containers but have tables."""
-    text = f"> | $a$ |\n> | --- |\n{last}"
+    text = f"> | $a$ |{ends}> | --- |{ends}{last}"
     for documents in (True, False):
         found, ended = (parse(end, documents=documents) for end in (text, text + "\n"))
         assert (found.text, found.blocks, found.spans) == (text, ended.blocks, ended.spans)
+
+
+@pytest.mark.parametrize("last", [">", "> ", "\t>", "  >"])
+def test_a_text_whose_lines_end_in_carriage_returns_alone_parses(last: str) -> None:
+    """A comment's body keeps the line ends it was sent, where a document's text has line
+    feeds made for it first, and the parser reads a lone carriage return as a line end
+    too: a comment ending in an empty line of a quote raised an IndexError."""
+    text = f"> | $a$ |\r> | --- |\r{last}"
+    for documents in (True, False):
+        parsed = parse(text, documents=documents)
+        assert [block.kind for block in parsed.blocks] == ["quote", "table"]
+        assert [span.tex for span in parsed.spans] == ["a"]
 
 
 def test_the_shared_cases_cover_the_profile() -> None:
