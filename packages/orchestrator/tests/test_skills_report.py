@@ -309,6 +309,66 @@ def test_a_packs_text_is_read_before_the_import_takes_the_stores_write(
     assert (len(report["broken_links"]), len(report["hidden_characters"])) == (1, 1)
 
 
+def test_an_import_that_adds_nothing_does_not_read_the_packs_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`managed fetch` of a revision imported before, which `up` asks for at every poll of
+    every configured pack, says `"unchanged": true` and keeps nothing: reading the pack
+    again would spend the link budget on a report that is thrown away."""
+    control = ControlStore(store_path(tmp_path / "state"))
+    try:
+        skills = SkillStore(control)
+        made = _snapshot({"alpha/SKILL.md": SKILL + "[x](gone.md)​\n"})
+        first, unchanged = skills.add("ss", made, USER)
+        assert not unchanged
+        assert (len(first.report["broken_links"]), len(first.report["hidden_characters"])) == (1, 1)
+        for name in ("broken_links", "hidden"):
+            monkeypatch.setattr(store, name, _refuse(name))
+        again, unchanged = skills.add("ss", made, USER)
+        assert (again.import_id, unchanged) == (first.import_id, True)
+    finally:
+        control.close()
+
+
+def _refuse(name: str) -> Callable[[tuple[PackFile, ...]], Any]:
+    def refusing(files: tuple[PackFile, ...]) -> Any:
+        raise AssertionError(f"{name} read the pack's text again")
+
+    return refusing
+
+
+def test_an_import_kept_after_another_writers_reads_the_packs_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The latest import is read before the write, so another writer can make one between
+    the two: the import is then kept after all, and its report must still say what the
+    pack's text holds. Here the other import is made while the latest is being read."""
+    control = ControlStore(store_path(tmp_path / "state"))
+    try:
+        skills = SkillStore(control)
+        made = _snapshot({"alpha/SKILL.md": SKILL + "[x](gone.md)​\n"})
+        first, _ = skills.add("ss", made, USER)
+        other = _snapshot({"alpha/SKILL.md": SKILL, "alpha/b.md": "other\n"})
+        real = store._same
+        calls = itertools.count()
+
+        def racing(latest: Any, snapshot: Snapshot) -> bool:
+            if next(calls):
+                return bool(real(latest, snapshot))
+            # The first ask is the one before the write, which decides whether to read the
+            # pack: another writer's import lands between it and the write.
+            SkillStore(control).add("ss", other, USER)
+            return True
+
+        monkeypatch.setattr(store, "_same", racing)
+        again, unchanged = skills.add("ss", made, USER)
+    finally:
+        control.close()
+    assert not unchanged
+    assert again.import_id > first.import_id
+    assert (len(again.report["broken_links"]), len(again.report["hidden_characters"])) == (1, 1)
+
+
 def test_a_pack_whose_front_matter_takes_too_long_to_read_is_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

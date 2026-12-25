@@ -192,12 +192,34 @@ class SkillStore:
         got = snapshot.fetched
         if (source == BUILTIN) != (got.kind == BUILTIN):
             raise ControlError(INVALID_REQUEST, f"{BUILTIN!r} names the built-in skills only")
-        read = _read(got.files)  # first: every other use of the store waits for a write
-        with self.control.write() as tx:
-            made = _add(tx.sql, source, snapshot, author, derived, read)
-            if within is not None:
-                within(tx.sql, *made)
-            return made
+        # Read before the write, since every other use of the store waits for one; and not
+        # at all when the latest import is already this one, as a fetch of a revision
+        # imported before is, which `up` asks for at every poll of every pack: its report
+        # is thrown away. `_add` reads the latest again under the write, which decides; if
+        # another writer made an import between the two, so that this one is kept after
+        # all, it asks for the text, which is read here and the import tried again.
+        read = None if self._latest_is(source, snapshot) else _read(got.files)
+        for attempt in range(2):
+            try:
+                with self.control.write() as tx:
+                    made = _add(tx.sql, source, snapshot, author, derived, read)
+                    if within is not None:
+                        within(tx.sql, *made)
+                    return made
+            except _UnreadError:
+                if attempt:
+                    raise
+                read = _read(got.files)
+        raise AssertionError("unreachable: the second attempt has the pack's text")
+
+    def _latest_is(self, source: str, snapshot: Snapshot) -> bool:
+        """Whether ``source``'s latest import is already this snapshot, from the same place
+        at the same revision, read without taking the store's write."""
+        if self.control.missing:
+            return False
+        with self.control.read() as tx:
+            latest = next(iter(_imports(tx.sql, source, limit=1)), None)
+        return latest is not None and _same(latest, snapshot)
 
     def keep(self, snapshot: Snapshot) -> None:
         """Keep a snapshot's files and skills, which no import names yet: what a managed
@@ -696,23 +718,41 @@ def _stopped(what: str, seconds: float, left: list[str], done: str) -> str:
     return f"{what} stopped after {seconds:g} s: those of {left[0][:200]}{more} are not {done}"
 
 
+class _UnreadError(Exception):
+    """An import is to be kept whose pack's text was not read, because the store's latest
+    import was this one when it was looked at and another writer has changed that."""
+
+
+def _same(latest: Imported, snapshot: Snapshot) -> bool:
+    """Whether ``latest`` is already this snapshot, from the same place at the same
+    revision, so that the import adds nothing."""
+    got = snapshot.fetched
+    return (snapshot.sha256, got.kind, got.origin, got.ref, got.commit) == (
+        latest.snapshot,
+        latest.kind,
+        latest.origin,
+        latest.ref,
+        latest.commit,
+    )
+
+
 def _add(
     db: sqlite3.Connection,
     source: str,
     snapshot: Snapshot,
     author: Author,
     derived: dict[str, Any] | None,
-    read: dict[str, Any],
+    read: dict[str, Any] | None,
 ) -> tuple[Imported, bool]:
     """``SkillStore.add`` in the open change ``db``; ``read``, what the report says of the
-    files' text (``_read``)."""
+    files' text (``_read``), or ``None`` where the caller found this import kept already
+    and so did not read it."""
     got = snapshot.fetched
     latest = next(iter(_imports(db, source)), None)
-    here = (snapshot.sha256, got.kind, got.origin, got.ref, got.commit)
-    if latest is not None and here == (
-        latest.snapshot, latest.kind, latest.origin, latest.ref, latest.commit
-    ):  # fmt: skip
+    if latest is not None and _same(latest, snapshot):
         return latest, True
+    if read is None:
+        raise _UnreadError
     _keep(db, snapshot)
     report: dict[str, Any] = {
         "skills": [skill.name for skill in snapshot.skills],
@@ -764,7 +804,15 @@ def _add(
         }
         if left:
             report["left_out"] = left
-    row = (*here[:3], got.ref, got.commit, got.archive_sha256, got.root)
+    row = (
+        snapshot.sha256,
+        got.kind,
+        got.origin,
+        got.ref,
+        got.commit,
+        got.archive_sha256,
+        got.root,
+    )
     cursor = db.execute(
         "INSERT INTO skill_imports(snapshot,kind,origin,ref,commit_id,archive_sha256,"
         "root,source,report,author,created) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
