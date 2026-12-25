@@ -52,6 +52,7 @@ import { backslashMath, type MathMeta } from './mathdelimiters';
 import { Kept } from './kept';
 import { OutOfTime, recoveredHtml, recoverMath, repairKey, type MathRenderer } from './mathrepair';
 import type { ModelRepairs } from './modelRepairs';
+import { referenceLabels } from './referencelabels';
 import { definesMacros } from './texDefinitions';
 import { visible, visibleOutput } from './text';
 
@@ -303,6 +304,7 @@ const escapeHtml = markdownit().utils.escapeHtml;
 function configured(documents: boolean): MarkdownIt {
   const md = markdownit('default', { html: false, linkify: false, typographer: false });
   md.validateLink = (url: string): boolean => LINK.test(url.trim());
+  referenceLabels(md);
   if (documents) frontMatterRule(md);
   dollarMath(md, MATH_RULES);
   backslashMath(md);

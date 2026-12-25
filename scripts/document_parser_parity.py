@@ -2,17 +2,31 @@
 """Project the server's document parse for the browser's differential tests.
 
 Input is a JSON list of whole source texts on stdin; output preserves every block's
-parent, source extent and text, and every formula's exact code-point offsets. This
-test utility runs no model, worker or service.
+parent, source extent and text, every formula's exact code-point offsets, and every
+link's and image's address and title. This test utility runs no model, worker or service.
 """
 
 from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Iterable, Iterator
+
+from markdown_it.token import Token
 
 from sandbox_science.orchestrator.documents.blocks import parse
 from sandbox_science.orchestrator.documents.identity import Allocator, fresh
+from sandbox_science.orchestrator.documents.parser import tokens
+
+
+def links(found: Iterable[Token]) -> Iterator[tuple[str, str, str]]:
+    """Each link and image in order, one in an image's description too."""
+    for token in found:
+        address = {"link_open": "href", "image": "src"}.get(token.type)
+        if address is not None:
+            title = token.attrGet("title") or ""
+            yield token.type, str(token.attrGet(address) or ""), str(title)
+        yield from links(token.children or ())
 
 
 def main() -> None:
@@ -56,6 +70,7 @@ def main() -> None:
                     }
                     for s in parsed.spans
                 ],
+                "links": list(links(tokens(text))),
             }
         )
     json.dump(results, sys.stdout, ensure_ascii=True)

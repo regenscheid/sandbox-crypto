@@ -36,6 +36,12 @@
     {"name": "a block can end in the next list item", "markdown": "- $$a\n- b$$\n", "blocks": [["list", 0, 0, 2], ["list_item", 1, 0, 2], ["equation", 2, 0, 2]], "math": [[2, "display", "a\n- b"]]},
     {"name": "tabs and indentation", "markdown": "-\tTabbed $t$\n\n  - two spaces $u$\n", "blocks": [["list", 0, 0, 3], ["list_item", 1, 0, 1], ["paragraph", 2, 0, 1], ["list_item", 1, 2, 3], ["paragraph", 2, 2, 3]], "math": [[2, "inline", "t"], [4, "inline", "u"]]},
     {"name": "trailing blank lines belong to no block", "markdown": "- one\n\n\n\nAfter.\n", "blocks": [["list", 0, 0, 1], ["list_item", 1, 0, 1], ["paragraph", 2, 0, 1], ["paragraph", 0, 4, 5]], "math": []},
-    {"name": "hard breaks and emphasis", "markdown": "**Bold $a$** and *em $b$*  \nnext line $c$.\n", "blocks": [["paragraph", 0, 0, 2]], "math": [[0, "inline", "a"], [0, "inline", "b"], [0, "inline", "c"]]}
+    {"name": "hard breaks and emphasis", "markdown": "**Bold $a$** and *em $b$*  \nnext line $c$.\n", "blocks": [["paragraph", 0, 0, 2]], "math": [[0, "inline", "a"], [0, "inline", "b"], [0, "inline", "c"]]},
+    {"name": "a no-break space in a reference's label is a space", "markdown": "See [the bound][Lemma\u00a0$n$].\n\n[Lemma $n$]: https://example.org/l\n", "blocks": [["paragraph", 0, 0, 1]], "math": []},
+    {"name": "white space at either end of a definition's label counts for nothing", "markdown": "See [the bound][Lemma $n$].\n\n[\u3000Lemma\u202f\n$n$\u00a0]: https://example.org/l\n", "blocks": [["paragraph", 0, 0, 1]], "math": []},
+    {"name": "a label of one no-break space defines nothing", "markdown": "Before.\n\n[\u00a0]: https://example.org/a\n\nAfter $x$.\n", "blocks": [["paragraph", 0, 0, 1], ["paragraph", 0, 2, 3], ["paragraph", 0, 4, 5]], "math": [[2, "inline", "x"]]},
+    {"name": "U+0085 and U+001C to U+001F are white space in a label, as in Python", "markdown": "See [the bound][Lemma\u0085$n$\u001c].\n\n[Lemma $n$]: https://example.org/l\n\n[\u001f]: https://example.org/a\n", "blocks": [["paragraph", 0, 0, 1], ["paragraph", 0, 4, 5]], "math": []},
+    {"name": "U+FEFF is a character of a label, as in Python", "markdown": "See [the bound][Lemma\ufeff$n$].\n\n[Lemma $n$]: https://example.org/l\n", "blocks": [["paragraph", 0, 0, 1]], "math": [[0, "inline", "n"]]},
+    {"name": "raw HTML with a no-break space in its tag is text too", "markdown": "<div\u00a0class=\"x\">\n$x$\n</div>\n\n<br\u00a0/> $y$\n", "blocks": [["paragraph", 0, 0, 3], ["paragraph", 0, 4, 5]], "math": [[0, "inline", "x"], [1, "inline", "y"]]}
   ]
 }
