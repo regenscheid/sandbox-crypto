@@ -35,7 +35,6 @@ from sandbox_science.workspace.app import create_app
 from .authentik_support import ADMINS, USERS, Authentik, as_user
 from .test_reviews import TOKEN
 
-pytestmark = pytest.mark.asyncio
 ClientFactory = Callable[..., Awaitable[TestClient[Any, Any]]]
 SEGMENT = "ssssssssssssssssssssss"
 CALLBACK = f"https://ws.example.test/oauth/callback/notes/{SEGMENT}"
