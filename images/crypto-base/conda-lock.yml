@@ -13,8 +13,8 @@
 version: 1
 metadata:
   content_hash:
-    linux-64: 5cb012309157c775038a31c021889dbea8a9c6f6fc67f1b82fa024a53d5a1d76
-    linux-aarch64: f7f898d8362ba61ec58537177e58646b56f33a3221949f3a3138328a0321c425
+    linux-64: a3538f9f4cf89fc4c8d7d1bda97e88669e15a76df8fdf1a5b149ac3f45548a6c
+    linux-aarch64: a170a5b3d4033c594bcbe07739f180282e805c855693eed26b13f02f0ce8d1a0
   channels:
   - url: conda-forge
     used_env_vars: []
@@ -10573,7 +10573,7 @@ package:
   category: main
   optional: false
 - name: tornado
-  version: '6.6'
+  version: 6.6.2
   manager: conda
   platform: linux-64
   dependencies:
@@ -10581,24 +10581,24 @@ package:
     libgcc: '>=15'
     python: ''
     python_abi: 3.14.*
-  url: https://conda.anaconda.org/conda-forge/linux-64/tornado-6.6-py314hfe1a184_0.conda
+  url: https://conda.anaconda.org/conda-forge/linux-64/tornado-6.6.2-py314hfe1a184_0.conda
   hash:
-    md5: 7e03e02f22cf9e7cdc0f81aba1e166fd
-    sha256: a49a4bb39d55580d81827343685a0bf1657b98ac0014929dd66a87d84662d731
+    md5: 953137de0569f9ef2eb657d989846440
+    sha256: 6bbbc92976cb583bf580cb336e3f1d2e456566686e3372f3b82d7f898404750f
   category: main
   optional: false
 - name: tornado
-  version: '6.6'
+  version: 6.6.2
   manager: conda
   platform: linux-aarch64
   dependencies:
     libgcc: '>=15'
     python: ''
     python_abi: 3.14.*
-  url: https://conda.anaconda.org/conda-forge/linux-aarch64/tornado-6.6-py314ha22a00f_0.conda
+  url: https://conda.anaconda.org/conda-forge/linux-aarch64/tornado-6.6.2-py314ha22a00f_0.conda
   hash:
-    md5: c4b23ccc3d2821f770c417a763134061
-    sha256: 0303183b7f652220a1cfe5e988b9fa42b1dce1a34e59cda9dc4c80d0f32efd14
+    md5: 4c0590cba71e9502e8150090dcc7d2f2
+    sha256: dc2503a8b4f1ade6bf78fa8b8e2cbeb1358354268aef43fd647ebc0bdbea8449
   category: main
   optional: false
 - name: traitlets

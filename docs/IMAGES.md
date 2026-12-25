@@ -264,6 +264,8 @@ After locking, review the diff, build, and update `licenses.txt` if the build as
 
 crypto-base's `pari-elldata` entries were added to its lockfile by hand, from conda-lock's solve of the amended `environment.yml`, because a fresh solve would also have moved about a hundred other packages; the lockfile's `content_hash` lines are the ones conda-lock computed for that environment file, and the next full `lock.sh` run replaces both. Nothing in the build or the tests reads `content_hash`.
 
+tornado moved to 6.6.2 in both research lockfiles the same way, for its security fixes: it is now named in each `environment.yml` with that floor, `conda-lock lock --update tornado` solved over the existing lockfile, and only tornado's two entries and the `content_hash` lines were taken from that solve. A lockfile may therefore be older than its `environment.yml`; a test checks that every locked version still meets the file's constraints.
+
 ## Tests
 
 `images/test.sh <profile> [image]` runs `images/checks/check_image.py` in the image twice. Each time it runs as uid 1000, with no capabilities, `no-new-privileges`, a read-only root filesystem, a populated workspace volume at `/sandbox` and tmpfs at `/tmp`, and for the research profiles a volume for the Conda prefix:

@@ -22,6 +22,7 @@ from typing import Any
 
 import pytest
 import yaml
+from packaging.specifiers import SpecifierSet
 
 from sandbox_science.policy.openshell import (
     BASELINE_READ_ONLY,
@@ -182,6 +183,22 @@ def test_lockfiles_pin_every_package_for_both_architectures(profile: str) -> Non
     for platform in PLATFORMS:
         names = {package["name"] for package in packages if package["platform"] == platform}
         assert wanted <= names, f"{platform} lacks {wanted - names}"
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+def test_the_lockfiles_meet_the_environments_constraints(profile: str) -> None:
+    # A package can be locked alone (docs/IMAGES.md, "Lockfiles"), so a lockfile may be older
+    # than its environment.yml, whose floors include security fixes (tornado's).
+    locked: dict[str, set[str]] = {}
+    for package in _lockfile(profile)["package"]:
+        locked.setdefault(package["name"], set()).add(package["version"])
+    environment = yaml.safe_load((IMAGES / profile / "environment.yml").read_text())
+    constraints = dict(spec.split() for spec in environment["dependencies"] if " " in spec)
+    assert constraints
+    for name, constraint in constraints.items():
+        wanted = SpecifierSet(constraint if constraint[0] in "<>" else f"=={constraint}")
+        for version in locked[name]:
+            assert wanted.contains(version, prereleases=True), f"{name} {version}: {constraint}"
 
 
 @pytest.mark.parametrize("profile", RESEARCH_PROFILES)
