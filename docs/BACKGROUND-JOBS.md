@@ -27,8 +27,8 @@ checkpoint interface. The worker then starts it again (`job_restarts.py`), up to
 `MAX_JOB_RESTARTS` (3) times, as attempts of the same execution:
 
 - **Never two at once.** A job restarts only when its attempt is known to have stopped:
-  its sandbox deleted, stopped or replaced, its daemon a new incarnation (which, as it
-  starts, ends the old incarnation's processes by their owner mark and by the sessions
+  its sandbox deleted, stopped or replaced, its daemon a new incarnation (which, before it
+  serves, ends the old incarnation's processes by their owner mark and by the sessions
   the old executor noted its jobs began), or its daemon no longer holding it. A loss the
   same daemon may still be running (an invalid replay, a failed reconciliation, an
   unconfirmed cancel) ends the job `lost`, and its error says why it was not restarted.

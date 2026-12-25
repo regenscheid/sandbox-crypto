@@ -6,9 +6,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import logging
 import os
+import shutil
 import signal
 import subprocess
+import threading
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -20,6 +23,7 @@ import pytest_asyncio
 from pydantic import ValidationError
 
 from sandbox_science.contracts import (
+    TERMINAL_STATES,
     ErrorKind,
     Execution,
     ExecutionContext,
@@ -33,11 +37,13 @@ from sandbox_science.contracts.recovery import RecoveryFence
 from sandbox_science.contracts.restarts import RESTART_POLICY, LossCause, Refusal
 from sandbox_science.contracts.worker import MAX_JOB_RESTARTS
 from sandbox_science.testing import eventually
-from sandbox_science.worker import sandbox_processes
+from sandbox_science.worker import backends, daemon, sandbox_processes
 from sandbox_science.worker.errors import WorkerError
 from sandbox_science.worker.job_restarts import REASONS, attempt_began, sent_attempts
 from sandbox_science.worker.manager import ExecutionManager
 from sandbox_science.worker.recovery_fence import operator_scope
+from sandbox_science.worker.revisions import Prepared
+from sandbox_science.worker.settings import LocalBackendSettings
 from sandbox_science.worker.store import Store
 from sandbox_science.worker.timeouts import MANAGER_TIMEOUTS
 
@@ -85,11 +91,12 @@ async def stdio(tmp_path: Path) -> AsyncIterator[Harness]:
 
 
 async def attempt_running(manager: ExecutionManager, execution_id: str, attempt: int) -> None:
-    """Until the job's ``attempt`` runs."""
+    """Until the job's ``attempt`` runs; fails at once, showing the job, if it has ended."""
 
     def runs() -> bool:
         execution = manager.get(execution_id)
         assert execution.job is not None
+        assert execution.state not in TERMINAL_STATES, execution
         return execution.job.attempt == attempt and execution.state is ExecutionState.RUNNING
 
     await eventually(runs, timeout=20)
@@ -195,6 +202,122 @@ async def test_restarts_stop_at_their_bound_and_the_job_ends_lost_with_every_att
     assert attempts_file(worker) == expected
 
 
+def held_daemon(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *patches: tuple[str, str]) -> None:
+    """New daemons whose clean-up says it began (``.executor/held``) and then waits for the
+    test (``.executor/go``), with other ``patches`` to their source."""
+    payload = tmp_path / "payload"
+    payload.mkdir()
+    for path in backends.SANDBOX_FILES:
+        shutil.copy(path, payload / path.name)
+    source = (payload / "daemon.py").read_text()
+    held = (
+        '            (state / "held").touch()\n'
+        '            while not (state / "go").exists():\n'
+        "                await asyncio.sleep(0.01)\n"
+    )
+    for old, new in (("            await asyncio.sleep(0.01)\n", held), *patches):
+        assert source.count(old) == 1, old
+        source = source.replace(old, new)
+    (payload / "daemon.py").write_text(source)
+    monkeypatch.setattr(backends, "DAEMON_SOURCE", payload / "daemon.py")
+
+
+@pytest.mark.asyncio
+async def test_a_new_daemon_takes_no_job_until_it_has_ended_the_lost_ones(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A new daemon kills, in rounds, the job sessions noted in its state directory. An attempt
+    # it took between two rounds would note its own session there, and the next round would
+    # kill it: the job then ended failed, by signal 9.
+    held_daemon(tmp_path, monkeypatch)
+    root = tmp_path / "worker"
+    async with await Harness.start(root, daemon=True, timeouts=TIMEOUTS) as worker:
+        project = worker.workspace.parent.parent
+        state = project / ".executor"
+        job, _ = await worker.manager.submit(request("cleaned", RESUMING, restart=True))
+        await attempt_running(worker.manager, job.execution_id, 1)
+        await eventually((worker.workspace / "checkpoint").exists, timeout=10)
+        kill_daemon(worker, job.execution_id)
+        await eventually((state / "held").exists, timeout=10)
+        try:
+            with pytest.raises(ConnectionRefusedError):
+                await asyncio.open_unix_connection(
+                    daemon.address(backends.daemon_token(root, "env1"), project)
+                )
+        finally:
+            (state / "go").touch()
+        result = await ended(worker, job.execution_id)
+        assert result.state is ExecutionState.SUCCEEDED
+        assert result.job is not None
+        assert result.job.attempt == 2
+        assert attempts_file(worker) == "attempt 1\nattempt 2\n"
+
+
+@pytest.mark.asyncio
+async def test_a_bridge_waits_for_a_daemon_that_is_slow_to_end_the_lost_ones(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A bridge that gave up on it would end it, and the next one would begin the clean-up
+    # again: the environment would never open. This one notes that it waits past its usual
+    # tries, made short here, and only then does the clean-up go on.
+    held_daemon(
+        tmp_path,
+        monkeypatch,
+        ("START_TRIES = 100\n", "START_TRIES = 5\n"),
+        ("CLEAN_TRIES = 300\n", "CLEAN_TRIES = 100_000\n"),
+        (
+            "            await asyncio.sleep(0.05)\n",
+            "            await asyncio.sleep(0.05)\n"
+            "            if tries > START_TRIES and (root / '.executor' / 'held').exists():\n"
+            "                (root / '.executor' / 'patient').touch()\n",
+        ),
+    )
+    async with await Harness.start(tmp_path / "worker", daemon=True, timeouts=TIMEOUTS) as worker:
+        state = worker.workspace.parent.parent / ".executor"
+        job, _ = await worker.manager.submit(request("patient", RESUMING, restart=True))
+        await attempt_running(worker.manager, job.execution_id, 1)
+        await eventually((worker.workspace / "checkpoint").exists, timeout=10)
+        kill_daemon(worker, job.execution_id)
+        await eventually((state / "patient").exists, timeout=10)
+        (state / "go").touch()
+        result = await ended(worker, job.execution_id)
+        assert result.state is ExecutionState.SUCCEEDED
+        assert result.job is not None
+        assert result.job.attempt == 2
+
+
+@pytest.mark.asyncio
+async def test_a_bridge_closed_while_it_waits_ends_with_the_daemon_it_started(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One that waited on would hold up whoever closed it for the channel's grace, 15 s, and
+    # then be killed before it could end its daemon (the leftover-process check sees that).
+    rounds = "        for _ in range(executor.sandbox_processes.KILL_ROUNDS):\n"
+    held = (
+        '        (state / "held").touch()\n'
+        '        while not (state / "go").exists():\n'
+        "            await asyncio.sleep(0.01)\n"
+    )
+    held_daemon(
+        tmp_path,
+        monkeypatch,
+        ("CLEAN_TRIES = 300\n", "CLEAN_TRIES = 100_000\n"),
+        (rounds, held + rounds),
+    )
+    backend = backends.LocalBackend(LocalBackendSettings(daemon=True), tmp_path / "worker")
+
+    async def ignored(*_: object) -> None:
+        return None
+
+    opening = asyncio.create_task(backend.open("env1", ignored, ignored))
+    state = backend.root / "env1" / "project" / ".executor"
+    await eventually((state / "held").exists, timeout=10)
+    opening.cancel()
+    done, _ = await asyncio.wait([opening], timeout=10)
+    assert done == {opening}
+    assert opening.cancelled()
+
+
 async def lost_and_waiting(worker: Harness, operation: str) -> Execution:
     """A restartable job whose first attempt is lost while its environment cannot be
     used (quarantined), so that its second attempt waits."""
@@ -258,6 +381,77 @@ async def test_a_given_up_environment_ends_the_waiting_restart_lost(worker: Harn
     assert REASONS[Refusal.SANDBOX_GONE] in result.result.error.message
     assert result.job is not None
     assert len(result.job.attempts) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waits", [False, True], ids=["running", "waiting"])
+async def test_a_lost_attempts_late_revision_leaves_the_next_attempt_alone(
+    worker: Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    waits: bool,
+) -> None:
+    # A ``revision`` event waits while its lockfile is checked in a thread. An attempt lost and
+    # started again meanwhile has another daemon, which numbers its events and package epochs
+    # afresh: the old event's number would mark the new events, ``running`` and ``end`` among
+    # them, as seen already.
+    script = "until [ -e go ]; do sleep 0.01; done; printf done"
+    job, _ = await worker.manager.submit(request("revised", script, restart=True))
+    await attempt_running(worker.manager, job.execution_id, 1)
+    revisions = worker.manager.revisions
+    await eventually(lambda: not revisions.needs_lockfile("env1"))
+    entered, checked = threading.Event(), threading.Event()
+    prepare = revisions.prepare
+
+    def held(raw: object) -> Prepared | None:
+        entered.set()
+        checked.wait(30)
+        return prepare(raw)
+
+    monkeypatch.setattr(revisions, "prepare", held)
+    saved = worker.store.recovery(job.execution_id)
+    assert saved is not None
+    late = asyncio.create_task(
+        worker.view.deliver(
+            "env1",
+            {
+                "execution": job.execution_id,
+                "event": "revision",
+                "fingerprint": "f" * 32,
+                "package_epoch": 40,
+                "managed": True,
+                "cause": job.execution_id,
+                "lockfile": {"pip": [{"name": "late", "version": "1.0"}]},
+                "source_from": saved[2] + 1,
+                "source_seq": 1000,
+                "_bridge": worker.view.live_channel(job.execution_id).bridge_id,
+            },
+        )
+    )
+    await eventually(entered.is_set, timeout=10)
+    if waits:
+        worker.view.quarantine("env1")
+    kill_daemon(worker, job.execution_id)
+    try:
+        if waits:
+            await eventually(lambda: worker.view.live(job.execution_id).channel is None, timeout=20)
+        else:
+            await attempt_running(worker.manager, job.execution_id, 2)
+    finally:
+        checked.set()
+    await late
+    saved = worker.store.recovery(job.execution_id)
+    assert saved is not None
+    assert saved[2] < 1000
+    incarnation = worker.view.channel("env1").incarnation
+    assert worker.store.kernel_starts.epoch("env1", incarnation, 40, "f" * 32) is None
+    assert [record for record in caplog.records if record.levelno >= logging.ERROR] == []
+    worker.view.release_quarantine("env1")
+    (worker.workspace / "go").touch()
+    result = await ended(worker, job.execution_id)
+    assert result.state is ExecutionState.SUCCEEDED
+    assert result.job is not None
+    assert result.job.attempt == 2
 
 
 @pytest.mark.asyncio
@@ -468,6 +662,7 @@ async def test_the_bound_holds_across_worker_restarts(worker: Harness) -> None:
 
         def runs(count: int = started) -> bool:
             execution = worker.manager.get(job.execution_id)
+            assert execution.state not in TERMINAL_STATES, execution
             return (
                 attempts_file(worker).count("attempt") == count
                 and execution.state is ExecutionState.RUNNING
