@@ -1,63 +1,63 @@
 {
   "packages": {
     "@milkdown/core": {
-      "version": "7.23.1",
+      "version": "7.25.0",
       "license": "MIT",
       "notices": {
         "LICENSE": "a9d856fd85b6598d7e894ce064a35921f2fb9bb4d903b905dd8d7b639e05422f"
       }
     },
     "@milkdown/ctx": {
-      "version": "7.23.1",
+      "version": "7.25.0",
       "license": "MIT",
       "notices": {
         "LICENSE": "a9d856fd85b6598d7e894ce064a35921f2fb9bb4d903b905dd8d7b639e05422f"
       }
     },
     "@milkdown/exception": {
-      "version": "7.23.1",
+      "version": "7.25.0",
       "license": "MIT",
       "notices": {
         "LICENSE": "a9d856fd85b6598d7e894ce064a35921f2fb9bb4d903b905dd8d7b639e05422f"
       }
     },
     "@milkdown/plugin-history": {
-      "version": "7.23.1",
+      "version": "7.25.0",
       "license": "MIT",
       "notices": {
         "LICENSE": "a9d856fd85b6598d7e894ce064a35921f2fb9bb4d903b905dd8d7b639e05422f"
       }
     },
     "@milkdown/preset-commonmark": {
-      "version": "7.23.1",
+      "version": "7.25.0",
       "license": "MIT",
       "notices": {
         "LICENSE": "a9d856fd85b6598d7e894ce064a35921f2fb9bb4d903b905dd8d7b639e05422f"
       }
     },
     "@milkdown/preset-gfm": {
-      "version": "7.23.1",
+      "version": "7.25.0",
       "license": "MIT",
       "notices": {
         "LICENSE": "a9d856fd85b6598d7e894ce064a35921f2fb9bb4d903b905dd8d7b639e05422f"
       }
     },
     "@milkdown/prose": {
-      "version": "7.23.1",
+      "version": "7.25.0",
       "license": "MIT",
       "notices": {
         "LICENSE": "a9d856fd85b6598d7e894ce064a35921f2fb9bb4d903b905dd8d7b639e05422f"
       }
     },
     "@milkdown/transformer": {
-      "version": "7.23.1",
+      "version": "7.25.0",
       "license": "MIT",
       "notices": {
         "LICENSE": "a9d856fd85b6598d7e894ce064a35921f2fb9bb4d903b905dd8d7b639e05422f"
       }
     },
     "@milkdown/utils": {
-      "version": "7.23.1",
+      "version": "7.25.0",
       "license": "MIT",
       "notices": {
         "LICENSE": "a9d856fd85b6598d7e894ce064a35921f2fb9bb4d903b905dd8d7b639e05422f"
@@ -72,13 +72,6 @@
     },
     "bail": {
       "version": "2.0.2",
-      "license": "MIT",
-      "notices": {
-        "license": "63cb98b3f6abfb3c3592c16f88253c1bdc834087bf52671e8ce5609e4eb693cf"
-      }
-    },
-    "ccount": {
-      "version": "2.0.1",
       "license": "MIT",
       "notices": {
         "license": "63cb98b3f6abfb3c3592c16f88253c1bdc834087bf52671e8ce5609e4eb693cf"
@@ -259,13 +252,6 @@
         "LICENSE": "cb992345949ccd6e8394b2cd6c465f7b897c864f845937dbf64e8997f389e164"
       }
     },
-    "escape-string-regexp": {
-      "version": "5.0.0",
-      "license": "MIT",
-      "notices": {
-        "license": "5c932d88256b4ab958f64a856fa48e8bd1f55bc1d96b8149c65689e0c61789d3"
-      }
-    },
     "extend": {
       "version": "3.0.2",
       "license": "MIT",
@@ -329,35 +315,7 @@
         "license": "c7bac77e21a64800a0dab2c72acac9764b8161ee257b20d74831dd7ee8c3151e"
       }
     },
-    "mdast-util-find-and-replace": {
-      "version": "3.0.5",
-      "license": "MIT",
-      "notices": {
-        "license": "dd1081884a92952802f4803110a6bb543acea9a814c786d58605b4c1219b5ebb"
-      }
-    },
     "mdast-util-from-markdown": {
-      "version": "2.1.0",
-      "license": "MIT",
-      "notices": {
-        "license": "dd1081884a92952802f4803110a6bb543acea9a814c786d58605b4c1219b5ebb"
-      }
-    },
-    "mdast-util-gfm": {
-      "version": "3.1.0",
-      "license": "MIT",
-      "notices": {
-        "license": "dd1081884a92952802f4803110a6bb543acea9a814c786d58605b4c1219b5ebb"
-      }
-    },
-    "mdast-util-gfm-autolink-literal": {
-      "version": "2.1.2",
-      "license": "MIT",
-      "notices": {
-        "license": "dd1081884a92952802f4803110a6bb543acea9a814c786d58605b4c1219b5ebb"
-      }
-    },
-    "mdast-util-gfm-footnote": {
       "version": "2.1.0",
       "license": "MIT",
       "notices": {
@@ -372,13 +330,6 @@
       }
     },
     "mdast-util-gfm-table": {
-      "version": "2.0.1",
-      "license": "MIT",
-      "notices": {
-        "license": "dd1081884a92952802f4803110a6bb543acea9a814c786d58605b4c1219b5ebb"
-      }
-    },
-    "mdast-util-gfm-task-list-item": {
       "version": "2.0.1",
       "license": "MIT",
       "notices": {
@@ -427,27 +378,6 @@
         "license": "dd1081884a92952802f4803110a6bb543acea9a814c786d58605b4c1219b5ebb"
       }
     },
-    "micromark-extension-gfm": {
-      "version": "3.0.0",
-      "license": "MIT",
-      "notices": {
-        "license": "536804b3adbff17dbbb9ed0d2bf9655b78f07640278581e37e3d7475282d5e61"
-      }
-    },
-    "micromark-extension-gfm-autolink-literal": {
-      "version": "2.1.0",
-      "license": "MIT",
-      "notices": {
-        "license": "536804b3adbff17dbbb9ed0d2bf9655b78f07640278581e37e3d7475282d5e61"
-      }
-    },
-    "micromark-extension-gfm-footnote": {
-      "version": "2.1.0",
-      "license": "MIT",
-      "notices": {
-        "license": "807a88522a850092aece49486207c17c313c4d5708ac276524840fe1caa0b0fa"
-      }
-    },
     "micromark-extension-gfm-strikethrough": {
       "version": "2.1.0",
       "license": "MIT",
@@ -460,13 +390,6 @@
       "license": "MIT",
       "notices": {
         "license": "dd1081884a92952802f4803110a6bb543acea9a814c786d58605b4c1219b5ebb"
-      }
-    },
-    "micromark-extension-gfm-task-list-item": {
-      "version": "2.1.0",
-      "license": "MIT",
-      "notices": {
-        "license": "536804b3adbff17dbbb9ed0d2bf9655b78f07640278581e37e3d7475282d5e61"
       }
     },
     "micromark-factory-destination": {
@@ -683,13 +606,6 @@
       "license": "MIT",
       "notices": {
         "LICENSE-MIT.txt": "483acb265f182907d1caf6cff9c16c96f31325ed23792832cc5d8b12d5f88c8a"
-      }
-    },
-    "remark-gfm": {
-      "version": "4.0.1",
-      "license": "MIT",
-      "notices": {
-        "license": "dd1081884a92952802f4803110a6bb543acea9a814c786d58605b4c1219b5ebb"
       }
     },
     "remark-inline-links": {

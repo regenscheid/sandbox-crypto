@@ -232,6 +232,42 @@ describe('an edit changes only what it touched in the source', () => {
     expect(source()).toMatch(/^One\.\n\n[*-] Two\.\n\nThree\.\n$/);
   });
 
+  it("adds to a list with the list's own marker", async () => {
+    const { editor, source, after, press } = await edit('- one\n- two\n\nLast.\n');
+    after('one');
+    press('Enter');
+    editor.insertText('new');
+    expect(source()).toBe('- one\n- new\n- two\n\nLast.\n');
+  });
+
+  it('leaves marks that touch as written, in a paragraph with a formula', async () => {
+    // The editor's own spelling of `*Then **b*** $x$ end.` has `__b__`.
+    const { editor, source, after, select, errors } = await edit(
+      'Let us write $x$ here.\n\n*Then **b*** $x$ end.\n\nLast.\n',
+    );
+    select('Let');
+    editor.format('bold');
+    select('here');
+    editor.format('italic');
+    const formatted = '**Let** us write $x$ *here*.\n\n*Then **b*** $x$ end.\n\n';
+    expect(source()).toBe(`${formatted}Last.\n`);
+    after('Last');
+    editor.format('bullets');
+    expect(source()).toBe(`${formatted}* Last.\n`);
+    expect(errors).toEqual([]);
+  });
+
+  it('makes code of a selection, and nothing of a caret', async () => {
+    const { editor, source, after, select } = await edit('One two.\n');
+    after('One');
+    editor.format('code');
+    editor.insertText('more');
+    expect(source()).toBe('Onemore two.\n');
+    select('two');
+    editor.format('code');
+    expect(source()).toBe('Onemore `two`.\n');
+  });
+
   it("changes a formula's LaTeX and keeps its delimiters", async () => {
     const { editor, source, select, root } = await edit(written);
     select('$x+1$');

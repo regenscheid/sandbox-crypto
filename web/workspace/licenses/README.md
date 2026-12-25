@@ -66,7 +66,7 @@ import of the scripting sandbox, the viewer components or the legacy build fails
 the build. The GUI's own build refuses PDF.js entirely.
 
 The document editor's Rich view is a part of the GUI's build loaded when the view
-is first shown. Its 83 packages (Milkdown, ProseMirror, the unified Markdown parser
+is first shown. Its 71 packages (Milkdown, ProseMirror, the unified Markdown parser
 and `diff`) are pinned in `packages` like the others, each by its version, declared
 license and the SHA-256 of the license file in its package root; all are MIT but
 `diff`, which is BSD-3-Clause. None ships a stylesheet, a font or another asset:
