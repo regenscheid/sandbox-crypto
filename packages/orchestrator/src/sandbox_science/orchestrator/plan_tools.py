@@ -1838,9 +1838,9 @@ class PlanTools:
                 target=receipt.status_revision,
                 limit=1,
             )
-            for kept in cast(tuple[PlanStatusChange, ...], page.items):
+            for change in cast(tuple[PlanStatusChange, ...], page.items):
                 given = request.outcome.evidence if request.outcome is not None else ()
-                stored = kept.outcome.evidence if kept.outcome is not None else ()
+                stored = change.outcome.evidence if change.outcome is not None else ()
                 resolved.extend(
                     {"path": item.path, **_resolved(claim)}
                     for item, claim in zip(given, stored, strict=False)
@@ -1858,8 +1858,8 @@ class PlanTools:
             target=receipt.progress_cursor,
             limit=len(entries),
         )
-        for step, kept in zip(entries, cast(tuple[PlanProgress, ...], page.items), strict=False):
-            for item, claim in zip(step.evidence, kept.evidence, strict=False):
+        for step, record in zip(entries, cast(tuple[PlanProgress, ...], page.items), strict=False):
+            for item, claim in zip(step.evidence, record.evidence, strict=False):
                 if isinstance(item, PathEvidence):
                     resolved.append({"path": item.path, **_resolved(claim)})
         return resolved

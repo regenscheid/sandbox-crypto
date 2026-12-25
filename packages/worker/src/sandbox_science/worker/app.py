@@ -180,7 +180,6 @@ _IDENTIFIER = TypeAdapter[str](Identifier)
 _MEDIA_TYPE = TypeAdapter[str](MediaType)
 
 Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
-_CLIENT: Final = "sandbox_science.client"
 _MAX_TOKEN: Final = 4096
 _READS: Final = frozenset(
     {
@@ -212,6 +211,9 @@ class Client:
 
     def allows(self, project_id: str) -> bool:
         return self.projects is None or project_id in self.projects
+
+
+_CLIENT: Final = web.RequestKey("client", Client)
 
 
 def _error(kind: ErrorKind, message: str, status: int) -> web.Response:
@@ -640,7 +642,7 @@ PROJECT_GUIDE = "docs/KUBERNETES-BUNDLE.md#adding-a-project"
 
 
 def _client(request: web.Request) -> Client:
-    return cast(Client, request[_CLIENT])
+    return request[_CLIENT]
 
 
 _BINDING_ROUTES = frozenset(

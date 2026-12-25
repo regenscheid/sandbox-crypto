@@ -234,7 +234,7 @@ def salvaged(fields: dict[str, object], error: ValidationError) -> RunRecord | N
                 kept.pop(name, None)
                 dropped.append(name)
                 continue
-            outermost = problem["type"] == RECURSION
+            outermost = problem["type"] in RECURSION
             replace = name in IN_PLACE
             path = (
                 mark_invalid(

@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal, cast
 
 import pytest
+from pydantic import ValidationError
 
 from sandbox_science.contracts import ExecutionContext
 from sandbox_science.orchestrator.context.agent import AgentContext
@@ -21,6 +22,7 @@ from sandbox_science.orchestrator.hooks import (
     Refusal,
     RunView,
     TurnHook,
+    prune,
 )
 from sandbox_science.orchestrator.loop import Transcript, attach_notices, run_task
 from sandbox_science.orchestrator.model import ModelTurn
@@ -447,3 +449,15 @@ async def test_a_gate_refuses_tool_calls_by_their_effect_class() -> None:
     assert shell["error"] == {"kind": "conflict", "message": "fenced"}
     assert listing["error"]["kind"] == "internal"  # it ran, against no worker
     assert fence.effects == ["effect", "read"]
+
+
+@pytest.mark.parametrize("kind", ["recursion_depth_exceeded", "recursion_loop"])
+def test_a_value_nested_too_deep_is_left_out_whole(kind: str) -> None:
+    """The error has a new name since pydantic 2.14.3, and the orchestrator image's pydantic
+    is older. By a name ``prune`` did not know, it took only the innermost level each time,
+    so the value stayed too deep and nothing of its summary was kept."""
+    error = ValidationError.from_exception_data(
+        "summary", [{"type": kind, "loc": ("found", 0, 0, 0), "input": "bottom"}]
+    )
+    value = {"found": [[["bottom"]], "beside"]}
+    assert prune(value, error) == ({"found": ["beside"]}, ["found.0"])
