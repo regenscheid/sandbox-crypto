@@ -48,7 +48,7 @@
     "vega-lite": "6.5.0"
   },
   "devDependencies": {
-    "@sveltejs/vite-plugin-svelte": "7.3.1",
+    "@sveltejs/vite-plugin-svelte": "7.3.3",
     "@types/mdast": "4.0.4",
     "happy-dom": "21.0.4",
     "mdast-util-from-markdown": "2.1.0",
@@ -56,11 +56,11 @@
     "micromark-util-types": "2.0.3",
     "prettier": "3.9.10",
     "prettier-plugin-svelte": "4.1.1",
-    "svelte-check": "4.7.7",
+    "svelte-check": "4.7.9",
     "typescript": "6.0.3",
     "unified": "11.0.5",
-    "vite": "8.3.7",
-    "vitest": "5.0.5"
+    "vite": "8.4.2",
+    "vitest": "5.1.2"
   },
   "overrides": {
     "@napi-rs/canvas": "$@napi-rs/canvas"

@@ -721,11 +721,11 @@
       }
     },
     "rolldown": {
-      "version": "1.2.19",
+      "version": "1.4.0",
       "license": "MIT",
       "notices": {
         "LICENSE": "23ecfff35a5a2e80d92142f75228912c3b1abc4b5a8337a821ff4397e2f9f734",
-        "THIRD-PARTY-LICENSE": "a877291d800ed43692f3f9ae09d8e01cc6f7293ad39d43896059c188ffbb8b7c"
+        "THIRD-PARTY-LICENSE": "06ca95d152cebd84d9b67ca6db331a35918fc6a4958f7fb4c6f235a86f74f8e0"
       }
     },
     "rope-sequence": {
@@ -1030,10 +1030,10 @@
       }
     },
     "vite": {
-      "version": "8.3.7",
+      "version": "8.4.2",
       "license": "MIT",
       "notices": {
-        "LICENSE.md": "a22152baa1aef74402443008e767e7c689a524c0909d19b0431d97f5ab066a13"
+        "LICENSE.md": "08e33b877348f46a921426e3defcc97d010e720a20e21ebf008ce5d655d1e7aa"
       }
     },
     "w3c-keyname": {
