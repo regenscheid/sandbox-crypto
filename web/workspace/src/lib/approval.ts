@@ -218,3 +218,23 @@ export function renderingHides(text: string): Concealed[] {
   }
   return found;
 }
+
+/** What a view shows beside a rendering of a text. */
+export interface BesideRendering {
+  links: FoundLink[];
+  hides: Concealed[];
+  /** Why neither is known, when the text could not be checked. */
+  unchecked: string | null;
+}
+
+/**
+ * A text's `linksIn`, when `links` asks for them, and what `renderingHides`. An error here
+ * would stop the page's update, and no text on it would show, so a view says it instead.
+ */
+export function besideRendering(text: string, links = true): BesideRendering {
+  try {
+    return { links: links ? linksIn(text) : [], hides: renderingHides(text), unchecked: null };
+  } catch (error) {
+    return { links: [], hides: [], unchecked: visible(String(error)) };
+  }
+}

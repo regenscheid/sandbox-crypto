@@ -23,7 +23,8 @@
  * had no time for, shown as written meanwhile. Without definitions, the worst formula
  * within these sizes takes KaTeX about 60 to 80 ms. The page keeps KaTeX's result for
  * each formula, so a text rendered again, as when a model repair arrives, sends KaTeX only
- * what is new. Rendering is a view: the text is never changed.
+ * what is new. Rendering is a view: the text is never changed. A text whose rendering
+ * fails is shown as written, with why, so that it does not take its page with it.
  *
  * KaTeX caps only positive sizes, so a formula can still draw outside its own box (with
  * `\smash` or a negative `\raisebox`); the stylesheet clips each rendered text to its
@@ -581,6 +582,11 @@ export interface Rendered {
   unfinished: boolean;
 }
 
+/** A text that is not rendered, as written; `why` is HTML. */
+function unrendered(source: string, why: string): string {
+  return `<p class="note">${why}, so it is shown as written.</p><pre>${escapeHtml(source)}</pre>`;
+}
+
 /** A text no go has had time for yet: shown as written. */
 function waitingHtml(source: string): string {
   return `<pre class="markdown-waiting">${escapeHtml(source)}</pre>`;
@@ -590,6 +596,11 @@ function waitingHtml(source: string): string {
 interface Produced {
   html: string;
   mismatches: Mismatch[];
+}
+
+/** A disagreement about the whole of a text. */
+function throughout(source: string, message: string): Mismatch[] {
+  return [{ lines: [0, source.split('\n').length], message }];
 }
 
 /** A text rendered by `produce` within the go's time, as `renderMarkdown` describes. */
@@ -603,9 +614,8 @@ function renderText(
 ): Rendered & { mismatches: Mismatch[] } {
   let rendered: Rendered & { mismatches: Mismatch[] };
   if (source.length > limits.rendered) {
-    const html =
-      `<p class="note">This text has ${source.length} characters, more than are rendered, ` +
-      `so it is shown as written.</p><pre>${escapeHtml(source)}</pre>`;
+    const why = `This text has ${source.length} characters, more than are rendered`;
+    const html = unrendered(source, why);
     rendered = { html, waiting: new Set(), unfinished: false, mismatches: [] };
   } else {
     const current = currentGo();
@@ -620,14 +630,18 @@ function renderText(
     }
     current.texts += 1;
     const rendering = newRendering(repairs, state, macros, limits);
-    const produced = produce({ [RENDERING]: rendering });
-    rendered = {
-      html: produced.html,
-      waiting: rendering.waiting,
-      unfinished: rendering.unfinished,
-      mismatches: produced.mismatches,
-    };
-    if (state !== null && rendering.unfinished) {
+    try {
+      const { html, mismatches } = produce({ [RENDERING]: rendering });
+      const { waiting, unfinished } = rendering;
+      rendered = { html, waiting, unfinished, mismatches };
+    } catch (error) {
+      // An error here would stop the page's update, and no text on it would show.
+      const reason = visible(String(error));
+      const html = unrendered(source, `This text could not be rendered (${escapeHtml(reason)})`);
+      const mismatches = throughout(source, `the browser could not render it: ${reason}`);
+      rendered = { html, waiting: new Set(), unfinished: false, mismatches };
+    }
+    if (state !== null && rendered.unfinished) {
       state.results = rendering.used;
       state.last = { source, rendered };
       return rendered;
@@ -704,10 +718,7 @@ export function renderDocument(
       mismatches = attached.mismatches;
     } catch (error) {
       // The document still renders, without IDs, and says why.
-      const lines = source.split('\n').length;
-      mismatches = [
-        { lines: [0, lines], message: `the browser could not map its parse: ${String(error)}` },
-      ];
+      mismatches = throughout(source, `the browser could not map its parse: ${String(error)}`);
     }
     for (const token of tokens) {
       if (token.type === 'math_block' || token.type === 'math_block_label') {
