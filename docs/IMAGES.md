@@ -175,7 +175,7 @@ Every download is pinned and checked:
 | micromamba | Release `2.9.0-0` from `mamba-org/micromamba-releases`, a static binary | Its published SHA-256 | BSD-3-Clause, with bundled libraries under MIT, OpenSSL and similar terms |
 | Conda packages | `images/<profile>/conda-lock.yml`: every package from conda-forge for linux-64 and linux-aarch64 | Each package's SHA-256, which micromamba checks | Each package's own; listed in the record |
 | G6K | `fplll/g6k` at `c71e084dd003e1ffbfe8c91a7211b0ce9da22245` (2025-11-09, version 0.1.2) | Git commit hash | GPL-2.0-or-later |
-| lattice-estimator | `malb/lattice-estimator` at `53da5982597709ba0fdf94ea37a84d822310fd84` (2026-08-19) | Git commit hash | LGPL-3.0-or-later |
+| lattice-estimator | `malb/lattice-estimator` at `67e4e7d7f658b572128c22698a0fb6226e1e8358` (2026-11-27) | Git commit hash | LGPL-3.0-or-later |
 | pdf_oxide | 0.3.78 wheels from PyPI (`images/crypto-base/requirements.txt`) | pip `--require-hashes` | MIT OR Apache-2.0 |
 | The harness (orchestrator) | `packages/contracts` and `packages/orchestrator` from this checkout, built into wheels by `build.sh` | Not downloaded: the image's tag and record name the commit, `-dirty` when the sources have uncommitted changes | MIT |
 
