@@ -12,7 +12,7 @@ unavailable check never establishes rejection or a fix.
 source in one fresh Node process (`check_many`), and more than one when the batch's
 formulas exceed one request's 256 KiB; each formula gets its own macro definitions,
 and no process serves two batches.
-It imports the same pinned KaTeX 0.18.9, options, bounded effective project/document macros
+It imports the same pinned KaTeX 0.19.1, options, bounded effective project/document macros
 and deterministic repair rules as the workspace GUI. Formula text is JSON
 data; it never selects JavaScript, a shell command, a path or a network endpoint.
 The checker makes no model calls and returns no rendered HTML.

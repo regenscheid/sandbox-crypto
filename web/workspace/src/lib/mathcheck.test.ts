@@ -15,7 +15,7 @@ describe('isolated math check shares the GUI renderer', () => {
       status: 'accepted',
       error: null,
       remedy: null,
-      engine: '0.18.9',
+      engine: '0.19.1',
       options: KATEX_OPTIONS,
     });
     expect(result).not.toHaveProperty('html');

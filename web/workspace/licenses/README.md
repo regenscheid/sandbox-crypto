@@ -10,7 +10,7 @@ unknown origins/assets and missing or changed inputs. There is no build-time
 network fetch. Vite's complete upstream license file includes notices for its
 own build dependencies; copying it intentionally includes those extra notices.
 
-KaTeX 0.18.9's package root is MIT, but its distributed fonts' TTF name records
+KaTeX 0.19.1's package root is MIT, but its distributed fonts' TTF name records
 explicitly name SIL OFL 1.1, the copyright holders and reserved font names. The
 build extracts those exact statements from the hash-checked TTF counterparts of
 the emitted fonts, and appends the complete OFL license body. It does not modify
