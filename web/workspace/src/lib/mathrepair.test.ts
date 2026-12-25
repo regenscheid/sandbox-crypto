@@ -263,20 +263,21 @@ describe('commands the repairs never make', () => {
       '\\\\',
     ];
     let seed = 12345;
-    const random = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+    // Math.imul: a product of doubles loses its low bits, and then the numbers repeat.
+    const random = () => (seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff) / 0x80000000;
     const misses: string[] = [];
-    let checked = 0;
+    const checked = new Set<string>();
     for (let n = 0; n < 300_000; n += 1) {
       const length = 1 + Math.floor(random() * 12);
       let tex = '';
       for (let i = 0; i < length; i += 1) tex += alphabet[Math.floor(random() * alphabet.length)];
       const stream = tokens(tex);
       if (stream === null) continue;
-      checked += 1;
+      checked.add(tex);
       if (stream.some((token) => definers.has(token)) && definesMacros(tex) === null)
         misses.push(tex);
     }
-    expect(checked).toBeGreaterThan(200_000);
+    expect(checked.size).toBeGreaterThan(200_000);
     expect(misses.slice(0, 5)).toEqual([]);
   });
 
