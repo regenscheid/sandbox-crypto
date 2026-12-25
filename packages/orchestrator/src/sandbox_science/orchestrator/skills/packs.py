@@ -220,14 +220,16 @@ _LINKED: Final = (".md", ".markdown", ".txt")
 LINK_SECONDS: Final = 2.0
 """The processor time the check of a pack's links may take. Markdown as people write it
 takes about 0.2 s a MiB, and text made to be slow a hundred times that."""
-_COMMENT: Final = 4096
-"""How far from its start the end of an HTML comment in a paragraph is looked for, so that
-many without one take time in proportion to their text."""
-_TAG_ALONE: Final = re.compile(r"</?[A-Za-z][A-Za-z0-9-]*(?:[\s/][^<>]*)?>\s*")
+_TAG: Final = r"</?[A-Za-z][A-Za-z0-9-]*(?:[\s/](?:\"[^\"]*\"|'[^']*'|[^<>\"'])*)?>"
+"""One HTML tag, open or closing, read in one pass: each alternative of what follows the
+name begins with a character of its own (a quote or neither quote), so the expression
+never reads a character twice, where the package's own takes twice as long for each
+attribute more. A quoted value may hold ``<`` and ``>``, as in ``<a title="a > b">``."""
+_TAG_AT: Final = re.compile(_TAG)
+_LETTER: Final = re.compile(r"[A-Za-z]")
+_TAG_ALONE: Final = re.compile(_TAG + r"\s*")
 """A line that holds one tag alone, which opens a block of HTML up to the next empty line
-and ends no paragraph (CommonMark's seventh kind, as in ``<example>``). The package's own
-expression for it takes twice as long for each attribute more; this one reads the line
-once, at the price of taking a few lines the package would not, such as ``<a ">``."""
+and ends no paragraph (CommonMark's seventh kind, as in ``<example>``)."""
 
 
 class _LateError(Exception):
@@ -279,22 +281,24 @@ def broken_links(files: tuple[PackFile, ...]) -> tuple[list[dict[str, Any]], lis
 
 
 def _link_parser(late: Callable[..., bool]) -> MarkdownIt:
-    """A CommonMark parser that asks ``late`` before each step. It reads an HTML tag with
-    expressions that read it once: the package's own for one can take twice as long for
-    each attribute more, and nothing stops it. A comment and a block of HTML hold no
+    """A CommonMark parser that asks ``late`` before each step. It reads HTML with
+    expressions and searches that read the text once: the package's own expression for a
+    tag can take twice as long for each attribute more, and nothing stops it. A comment,
+    CDATA, a processing instruction, a declaration, a tag and a block of HTML hold no
     link, as in CommonMark."""
     parser = MarkdownIt("commonmark")
     alt = ["paragraph", "reference", "blockquote"]
     parser.block.ruler.at("html_block", _html_block, {"alt": alt})
     parser.block.ruler.before("code", "late", late, {"alt": [*alt, "list"]})
-    parser.inline.ruler.at("html_inline", _comment)
+    parser.inline.ruler.at("html_inline", _Skipped().rule)
     parser.inline.ruler.before("text", "late", late)
     return parser
 
 
 def _html_block(state: StateBlock, start: int, end: int, silent: bool) -> bool:
     """The package's rule, with ``_TAG_ALONE`` in place of the package's expression for a
-    line that holds one tag alone, the one kind that cannot end a paragraph."""
+    line that holds one tag alone, the one kind that cannot end a paragraph. A line the
+    expression does not take, which the package's own would, is read as Markdown."""
     options = cast(dict[str, object], state.md.options)
     if state.is_code_block(start) or not options.get("html"):
         return False  # the package's own guards, which its rule applies after ours
@@ -317,14 +321,63 @@ def _html_block(state: StateBlock, start: int, end: int, silent: bool) -> bool:
     return True
 
 
-def _comment(state: StateInline, silent: bool) -> bool:
-    """An HTML comment in a paragraph, skipped."""
-    if not state.src.startswith("<!--", state.pos):
-        return False
-    end = state.src.find("-->", state.pos, state.pos + _COMMENT)
-    if end >= 0:
-        state.pos = end + 3
-    return end >= 0
+class _Skipped:
+    """The HTML in a paragraph that the package's own rule leaves aside, skipped: a
+    comment, CDATA, a processing instruction, a declaration and a tag, all of which hold
+    no link, as in CommonMark.
+
+    The package finds each with one expression whose tag alternative can take twice as
+    long for each attribute more. These read a tag with ``_TAG_AT`` and find the others'
+    ends with ``str.find``, which reads each character once. A text whose openings never
+    end costs one pass over it for each kind, however many it holds: where a search finds
+    no end there is none later either, so the next search stops where that one began.
+
+    It leaves aside a little more than the package: a comment holding ``--``, which the
+    package's expression refuses, ends at the first ``-->`` here, and a tag such as
+    ``<a "x">`` is taken as one. Leaving more aside reports fewer links, never more.
+    """
+
+    _ENDS: Final = (("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>"))
+
+    def __init__(self) -> None:
+        self._src = ""
+        self._none: dict[str, int] = {}
+
+    def rule(self, state: StateInline, silent: bool) -> bool:
+        """Skip what starts at ``state.pos``, as the package's rule does, pushing no token
+        of it: nothing a token of HTML holds is a link of the pack."""
+        src, pos = state.src, state.pos
+        options = cast(dict[str, object], state.md.options)
+        if not src.startswith("<", pos) or not options.get("html"):
+            return False  # the package's own guard, which its rule applies first too
+        for opening, closing in self._ENDS:
+            if src.startswith(opening, pos):
+                return self._skip(state, len(opening), closing)
+        if src.startswith("<!", pos) and _LETTER.match(src, pos + 2) is not None:
+            return self._skip(state, 2, ">")  # a declaration, as ``<!DOCTYPE html>``
+        if (found := _TAG_AT.match(src, pos)) is None:
+            return False
+        state.pos = found.end()
+        return True
+
+    def _skip(self, state: StateInline, after: int, closing: str) -> bool:
+        """Skip from ``state.pos``, whose opening is ``after`` characters long, past the
+        next ``closing``; nothing when the text holds none."""
+        src, pos = state.src, state.pos
+        if src is not self._src:
+            self._src, self._none = src, {}
+        none_from = self._none.get(closing)
+        if none_from is not None and pos >= none_from:
+            return False
+        # Where the last search found no end, this one stops: only the text between them
+        # can hold one, so the searches of a text together read it once.
+        stop = None if none_from is None else none_from + len(closing) - 1
+        end = src.find(closing, pos + after, stop)
+        if end < 0:
+            self._none[closing] = pos if none_from is None else min(none_from, pos)
+            return False
+        state.pos = end + len(closing)
+        return True
 
 
 def _targets(tokens: list[Token]) -> list[str]:

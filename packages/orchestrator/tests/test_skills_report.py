@@ -14,9 +14,10 @@ import math
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import pytest
+from markdown_it import MarkdownIt
 
 from sandbox_science.orchestrator.control import ControlError, ControlStore
 from sandbox_science.orchestrator.control.store import store_path
@@ -36,6 +37,8 @@ from sandbox_science.testing import assert_linear
 SKILL = "---\nname: alpha\ndescription: Says the marker.\n---\n"
 ATTRIBUTE = " a=b\u00a0c"
 """One the parser package's expression for a tag reads in two ways."""
+QUOTED = " a=\"b>c\" d='e<f'"
+"""Attributes whose quoted values hold the characters that end a tag."""
 
 
 def _files(files: dict[str, str]) -> tuple[PackFile, ...]:
@@ -63,7 +66,13 @@ def _report(state: Path, files: dict[str, str], warnings: tuple[str, ...] = ()) 
         pytest.param("x <a", ATTRIBUTE, ")", 65_536, id="tag"),
         pytest.param("<a", ATTRIBUTE, ")", 65_536, id="tag-alone-unclosed"),
         pytest.param("<a", ATTRIBUTE, ">", 65_536, id="tag-alone"),
+        pytest.param("x <a", QUOTED, ")", 65_536, id="quoted-attributes"),
+        pytest.param("<a", QUOTED, ">", 65_536, id="quoted-attributes-alone"),
         pytest.param("x ", "<!--", ")", 262_144, id="open-comments"),
+        pytest.param("x ", "<![CDATA[", ")", 262_144, id="open-cdata"),
+        pytest.param("x ", "<?", ")", 262_144, id="open-processing"),
+        pytest.param("x ", "<!A", ")", 262_144, id="open-declarations"),
+        pytest.param("x <!-- ", "a ", " -->", 262_144, id="one-long-comment"),
         pytest.param("", "<!-- x\n\n", ")", 65_536, id="open-blocks"),
         pytest.param("", "[", ")", 65_536, id="brackets"),
         pytest.param("[a](", "../", ")", 65_536, id="long-target"),
@@ -73,8 +82,10 @@ def test_the_links_are_read_in_time_linear_in_the_text(
     monkeypatch: pytest.MonkeyPatch, opening: str, unit: str, closing: str, size: int
 ) -> None:
     """A tag of 24 such attributes, 148 characters, took 3.5 s, and each one more twice
-    that; the check's time limit cannot stop an expression. A line that is one whole tag
-    is read by an expression of this file's own, which reads it once."""
+    that; the check's time limit cannot stop an expression. A tag is read by an expression
+    of this file's own, which reads it once, and a comment, CDATA, a processing
+    instruction and a declaration by searches that read the text once in all, however
+    many of them never end."""
     monkeypatch.setattr(packs, "LINK_SECONDS", math.inf)
 
     def check(text: str) -> object:
@@ -104,6 +115,21 @@ def test_hidden_characters_are_counted_in_time_linear_in_the_text(char: str) -> 
         ("<details>\n\n[x](x.md)\n\n</details>\n", ["x.md"]),
         ('<a href="gone.md">[x](x.md)</a>\n', ["x.md"]),
         ("`<!--` [x](x.md) `-->`\n", ["x.md"]),
+        # A quoted attribute value may hold the characters that end a tag, and a comment
+        # in a paragraph may be of any length (both were reported as broken links).
+        ('<example note="a > b">\n[x](gone.md)\n</example>\n', []),
+        ('<a title="a<b">\n[x](gone.md)\n</a>\n', []),
+        ("<a href='x>y'>\n[x](gone.md)\n</a>\n", []),
+        ('<img src="a" alt="b>c">\n[x](gone.md)\n', []),
+        ('Text <a title="[y](gone.md)">w</a> and [z](z.md)\n', ["z.md"]),
+        ("Note <!-- " + "." * 5000 + " [x](gone.md) --> and [z](z.md)\n", ["z.md"]),
+        # CDATA, a processing instruction and a declaration hold no link either.
+        ("Note <![CDATA[ [x](gone.md) ]]> and [z](z.md)\n", ["z.md"]),
+        ("Note <? [x](gone.md) ?> and [z](z.md)\n", ["z.md"]),
+        ("Note <!A [x](gone.md) > and [z](z.md)\n", ["z.md"]),
+        ("Note <![CDATA[ [x](x.md), which nothing ends\n", ["x.md"]),
+        ("Note <? [x](x.md), which nothing ends\n", ["x.md"]),
+        ("Note <!A [x](x.md), which nothing ends\n", ["x.md"]),
         # A tag alone on its line opens a block of its own, which ends at an empty line.
         ("<example>\n[x](gone.md)\n</example>\n", []),
         ("<picture>\n[x](gone.md)\n</picture>\n", []),
@@ -123,6 +149,71 @@ def test_links_in_comments_and_blocks_of_html_are_not_reported(text: str, links:
     (docs/SKILLS.md, docs/specs/skills.md, SK-32)."""
     found, unchecked = broken_links(_files({"alpha/SKILL.md": SKILL + text}))
     assert ([item["link"] for item in found], unchecked) == (links, [])
+
+
+_HTML: Final = (
+    "",
+    "Text here.",
+    "[x](gone.md)",
+    "![i](img.png)",
+    "<example>",
+    "</example>",
+    '<example note="a > b">',
+    "<a href='x>y'>",
+    '<img src="a" alt="b>c">',
+    "<9bad>",
+    "<b>",
+    "Note <!-- a comment --> more",
+    "Note <!-- " + "." * 2000 + " [x](gone.md) -->",
+    "Note <!-- never ends",
+    "Note <![CDATA[ [x](gone.md) ]]>",
+    "Note <? [x](gone.md) ?>",
+    "Note <!A [x](gone.md) >",
+    'Text <span title="a>b">[x](gone.md)</span>',
+    'Text <a title="[y](gone.md)">w</a>',
+    "<!--",
+    "-->",
+    "    <example>",
+    "`<!--` [x](x.md) `-->`",
+    "<details>",
+    "</details>",
+)
+"""Lines of HTML and links, combined into the texts of the differential check below."""
+
+
+def _package_links(text: str) -> list[str]:
+    """The relative link and image targets the parser package's own CommonMark parser
+    finds, in order, each once: what the report would hold were nothing left aside."""
+    found: list[str] = []
+    for token in MarkdownIt("commonmark").parse(text):
+        for child in token.children or ():
+            target = child.attrs.get("href" if child.type == "link_open" else "src")
+            if child.type in ("link_open", "image") and isinstance(target, str):
+                found.append(target)
+    return list(dict.fromkeys(found))
+
+
+def test_the_import_reports_no_link_the_parser_package_leaves_aside() -> None:
+    """The import reads HTML with rules of its own, so that no expression of the package's
+    can take twice as long for each attribute more. They must leave more aside than the
+    package, never less: a link reported where the package finds none is a broken link
+    reported of a pack that has none (docs/SKILLS.md, docs/specs/skills.md, SK-32).
+
+    Of 15,625 texts of three such lines, the import leaves 11 targets aside that the
+    package finds, all of them under a line holding an unterminated quote (``<a ">``),
+    and finds none the package does not.
+    """
+    reported: dict[str, tuple[list[str], list[str]]] = {}
+    for combination in itertools.product(_HTML, repeat=3):
+        text = "\n".join(combination) + "\n"
+        # No file of the pack but SKILL.md, so every relative link found is reported.
+        found, unchecked = broken_links(_files({"alpha/SKILL.md": SKILL + text}))
+        assert not unchecked
+        links = [item["link"] for item in found]
+        if (package := _package_links(SKILL + text)) != links:
+            reported[text] = (package, links)
+    extra = {text: both for text, both in reported.items() if set(both[1]) - set(both[0])}
+    assert not extra, f"{len(extra)} texts hold a link the package leaves aside, as {extra}"
 
 
 def test_a_link_to_a_folder_of_the_pack_is_not_broken() -> None:
