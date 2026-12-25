@@ -42,15 +42,16 @@ def _files(files: dict[str, str]) -> tuple[PackFile, ...]:
     return tuple(PackFile(path, text.encode()) for path, text in files.items())
 
 
-def _snapshot(files: dict[str, str]) -> Snapshot:
-    return snapshot(Fetched("git", "/pack", "", _files(files), (), None, "a" * 40))
+def _snapshot(files: dict[str, str], warnings: tuple[str, ...] = ()) -> Snapshot:
+    fetched = Fetched("git", "/pack", "", _files(files), (), None, "a" * 40, warnings=warnings)
+    return snapshot(fetched)
 
 
-def _report(state: Path, files: dict[str, str]) -> dict[str, Any]:
-    """The report of an import of ``files``."""
+def _report(state: Path, files: dict[str, str], warnings: tuple[str, ...] = ()) -> dict[str, Any]:
+    """The report of an import of ``files``; ``warnings``, the fetch's own."""
     control = ControlStore(store_path(state))
     try:
-        made, _ = SkillStore(control).add("ss", _snapshot(files), USER)
+        made, _ = SkillStore(control).add("ss", _snapshot(files, warnings), USER)
         return made.report
     finally:
         control.close()
@@ -132,20 +133,33 @@ def test_a_link_to_a_folder_of_the_pack_is_not_broken() -> None:
     assert [item["link"] for item in found] == ["ref/de", "re", "ref/deep/n.md/x", "..", "ref-b"]
 
 
+@pytest.mark.parametrize(
+    "slow",
+    [
+        pytest.param("a *b* " * 1000, id="inline-text"),
+        pytest.param("---\n" * 3000, id="blocks"),
+        pytest.param('[a]: /x "' + "t\n" * 3000 + '"\n', id="a-references-title"),
+    ],
+    # Each kind of text reaches the limit by a different step of the parser, so that the
+    # move to markdown-it-py 4.4.0 cannot quietly leave one of them unchecked: blocks with
+    # no inline text need the check between blocks, and a reference's title needs the
+    # check in the rules that may end a paragraph, a reference and a quote.
+)
 def test_a_check_of_links_past_its_time_says_which_files_it_left_out(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slow: str
 ) -> None:
     """On a clock that moves on by a millisecond each time it is read, which the parser
     does before each of its steps: what was checked before the slow file is reported, and
-    the warning names that file and counts the rest."""
-    files = {"alpha/SKILL.md": SKILL + "[x](gone.md)\n", "alpha/slow.md": "a *b* " * 1000}
+    the warning names that file and counts the rest, beside the import's own warnings."""
+    files = {"alpha/SKILL.md": SKILL + "[x](gone.md)\n", "alpha/slow.md": slow}
     files |= {"alpha/z.md": "[y](gone.md)\n", "alpha/z.py": "pass\n"}
     reads = itertools.count()
     monkeypatch.setattr(time, "thread_time", lambda: next(reads) / 1000)
-    report = _report(tmp_path / "state", files)
+    report = _report(tmp_path / "state", files, warnings=("alpha/A.md differs only by case",))
     assert report["broken_links"] == [{"path": "alpha/SKILL.md", "link": "gone.md"}]
     assert report["warnings"] == [
-        "checking links stopped after 2 s: those of alpha/slow.md and 1 more are not checked"
+        "checking links stopped after 2 s: those of alpha/slow.md and 1 more are not checked",
+        "alpha/A.md differs only by case",
     ]
 
 
