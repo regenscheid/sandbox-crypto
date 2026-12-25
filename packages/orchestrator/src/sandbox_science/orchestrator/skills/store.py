@@ -261,7 +261,7 @@ class SkillStore:
                 }
                 shorts = cast(dict[str, str], given.get("descriptions", {}))
                 entries_of = set(cast(list[str], given.get("entry", [])))
-                for name, description, body in db.execute(
+                for name, description, body_sha256 in db.execute(
                     "SELECT name,description,body_sha256 FROM skill_skills WHERE snapshot=? "
                     "ORDER BY name",
                     (found.snapshot,),
@@ -271,7 +271,7 @@ class SkillStore:
                             pin.source,
                             name,
                             served(description),
-                            body,
+                            body_sha256,
                             found.snapshot,
                             revision,
                             served(shorts[name]) if name in shorts else None,
