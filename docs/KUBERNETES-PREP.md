@@ -339,14 +339,29 @@ If the Pod does not end `Succeeded`, or the second log has one line, do not upgr
 Then, in this order:
 
 1. **Values.** `helm -n openshell get values openshell -o yaml > openshell-values-live.yaml`, with `global.image.tag: "0.1.14"` set in it. The chart and the tag move together: chart 0.1.14 with the tag left at 0.1.12 runs 0.1.12's images. Render with exactly that file (`helm template openshell oci://quay.io/ai-openshell/charts/openshell --version 0.1.14 -n openshell -f openshell-values-live.yaml --set agentSandbox.preflight.enabled=false`) and compare its `gateway.toml` with the live one (`kubectl -n openshell get configmap openshell-config -o yaml`): only the tags of `sandbox_runtime_image` and `supervisor_image` differ. The gateway's Pod differs in its image and its `terminationGracePeriodSeconds` (60, from 30). Never apply the rendering: it carries a new random credential-storage key.
-2. **A quiet time.** No agent run is under way, and `$OPENSHELL_EXEC sandbox list` (the helper of step 10) shows no sandbox `Starting`, `Stopping` or `Suspending`: the gateway repeats such a step when it starts, and a sandbox that was starting gets new Pods. Kernels and background jobs may run on, since steps 3 to 5 leave their sandboxes alone, **but only for about ten minutes without a gateway**. Only the gateway renews a sandbox's session tokens (`ttl_secs = 3600` in both releases' `gateway.toml`, renewed at about 80 % of their life), and a supervisor cannot renew a token that has run out: its runtime then freezes the workload and kills its processes 30 s later. By that renewal code a sandbox has between 12 and 60 minutes left when the gateway stops, so after about 12 minutes the first of them can lose its work and after an hour all of them have (read in the source of 0.1.10, 0.1.12 and 0.1.14; not reproduced). Files, installed packages and the sandbox itself are not affected. So keep steps 3 and 4 short: render and compare the values before the stop, and, if the gateway's node has not run 0.1.14 yet, pull its image there first, since that pull would otherwise fall inside the outage:
+2. **A quiet time.** No agent run is under way, and `$OPENSHELL_EXEC sandbox list` (the helper of step 10) shows no sandbox `Starting`, `Stopping` or `Suspending`: the gateway repeats such a step when it starts, and a sandbox that was starting gets new Pods. Kernels and background jobs may run on, since steps 3 to 5 leave their sandboxes alone, **but only for about ten minutes without a gateway**. Only the gateway renews a sandbox's session tokens (`ttl_secs = 3600` in both releases' `gateway.toml`, renewed at about 80 % of their life), and a supervisor cannot renew a token that has run out: its runtime then freezes the workload and kills its processes 30 s later. By that renewal code a sandbox has between 12 and 60 minutes left when the gateway stops, so after about 12 minutes the first of them can lose its work and after an hour all of them have (read in the source of 0.1.10, 0.1.12 and 0.1.14; not reproduced). Files, installed packages and the sandbox itself are not affected. So keep steps 3 and 4 short: render and compare the values before the stop, and, unless the gateway's node has run 0.1.14 already, read the image onto it first, since that pull would otherwise fall inside the outage. The Pod below only prints the release and ends; it mounts nothing, and the node is where `openshell-0` runs now, which its data volume keeps it on (`kubectl -n openshell get pod openshell-0 -o jsonpath='{.spec.nodeName}{"\n"}'`).
+
+   ```yaml
+   # gateway-image-pull.yaml
+   apiVersion: v1
+   kind: Pod
+   metadata: {name: gateway-image-pull, namespace: openshell}
+   spec:
+     nodeName: <the node openshell-0 runs on>
+     restartPolicy: Never
+     automountServiceAccountToken: false
+     containers:
+       - name: pull
+         image: quay.io/ai-openshell/gateway:0.1.14           # the image's own entrypoint
+         args: ["--version"]
+         securityContext: {allowPrivilegeEscalation: false, runAsNonRoot: true, capabilities: {drop: [ALL]}, seccompProfile: {type: RuntimeDefault}}
+   ```
 
    ```sh
-   kubectl -n openshell run gateway-image-pull --restart=Never --command \
-     --image=quay.io/ai-openshell/gateway:0.1.14 \
-     --overrides='{"spec":{"nodeName":"<the gateway's node>"}}' -- true
+   kubectl apply -f gateway-image-pull.yaml
    kubectl -n openshell wait pod/gateway-image-pull --for=jsonpath='{.status.phase}'=Succeeded --timeout=600s
-   kubectl -n openshell delete pod gateway-image-pull
+   kubectl -n openshell logs gateway-image-pull                # openshell 0.1.14
+   kubectl delete -f gateway-image-pull.yaml
    ```
 
    From here until the upgrade is accepted, create and delete no environment and start no agent run but the checks'.
