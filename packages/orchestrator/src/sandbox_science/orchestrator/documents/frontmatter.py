@@ -83,12 +83,23 @@ uses a macro with one, KaTeX could define macros that the browser's check does n
 
 
 class NoAliases(yaml.SafeLoader):
-    """The safe loader, refusing aliases."""
+    """The safe loader, refusing aliases. What it raises for a value it cannot read is a
+    ``YAMLError`` or a ``ValueError``, not whatever its reading ran into."""
 
     def compose_node(self, parent: Any, index: Any) -> Any:
         if self.check_event(yaml.AliasEvent):
             raise yaml.YAMLError("aliases are not allowed in front matter")
         return super().compose_node(parent, index)
+
+    def construct_object(self, node: Any, deep: bool = False) -> Any:
+        try:
+            value: object = cast(Any, super()).construct_object(node, deep=deep)
+        except (ArithmeticError, AttributeError, LookupError) as exc:  # as for !!int ""
+            kind = node.tag.rpartition(":")[2]
+            raise yaml.YAMLError(f"a value cannot be read as {kind}") from exc
+        if isinstance(value, int):
+            str(value)  # refuses one in hexadecimal as long as it refuses one in decimal
+        return value
 
 
 @dataclass(frozen=True)

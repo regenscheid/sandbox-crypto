@@ -318,6 +318,11 @@ def test_an_archive_that_lists_a_path_twice_is_refused(tmp_path: Path) -> None:
         ("description: d\nx: .nan", "not finite"),
         ("description: d\nx: {2001-01-01: y}", "key that is not text"),
         ("description: d\nx: {1: y}", "key that is not text"),
+        ('description: d\nx: !!int ""', "not valid YAML"),
+        ("description: d\nx: !!bool maybe", "not valid YAML"),
+        ("description: d\nx: !!timestamp soon", "not valid YAML"),
+        pytest.param("description: d\nx: 1" + ":59" * 200 + ".5", "not valid YAML", id="float"),
+        pytest.param("description: d\nx: 0x" + "f" * 4000, "not valid YAML", id="hexadecimal"),
     ],
 )
 def test_front_matter_is_read_strictly(front: str, reason: str) -> None:

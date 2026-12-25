@@ -244,6 +244,11 @@ def test_front_matter_gives_the_title_and_macros() -> None:
         ("macros: [1]", "macros is not a mapping"),
         ("macros:\n  '\\a b': x", "is not a name"),
         ("title: 'open", "not YAML"),
+        ('title: !!int ""', "a value cannot be read as int"),
+        ("macros:\n  F: !!bool maybe", "a value cannot be read as bool"),
+        ("title: !!timestamp soon", "a value cannot be read as timestamp"),
+        pytest.param("title: 1" + ":59" * 200 + ".5", "cannot be read as float", id="float"),
+        pytest.param("title: 0x" + "f" * 4000, "not YAML", id="hexadecimal"),
         ("[" * 200 + "]" * 200, ""),
     ],
 )
