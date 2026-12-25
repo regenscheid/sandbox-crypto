@@ -102,6 +102,9 @@ testpaths = ["packages", "images"]
 addopts = "--import-mode=importlib -ra --strict-markers"
 # pytest-asyncio runs every async test and fixture; pytest-aiohttp recommends this mode.
 asyncio_mode = "auto"
+# Every async fixture here has function scope, which pytest-asyncio's next major version
+# makes the default; unset, it warns at the start of each run.
+asyncio_default_fixture_loop_scope = "function"
 # A hung test fails after five minutes instead of stalling the run (--timeout=0 turns this off).
 timeout = 300
 markers = [
