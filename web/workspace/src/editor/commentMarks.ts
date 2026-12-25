@@ -14,7 +14,7 @@ import { commentAnchor } from '../lib/commentAnchors';
 import type { CommentThread, DocumentRevision } from '../lib/api';
 import type { DocumentBlock } from '../lib/api-types';
 import type { ReaderAnchor } from '../lib/documentSelection';
-import { readDialect } from './dialect';
+import { tryReadDialect } from './dialect';
 
 /** A passage of the document's text, in UTF-16 units. */
 export interface TextRange {
@@ -39,6 +39,10 @@ export interface Placement {
   revision: DocumentRevision;
   blocks: ReadonlyMap<string, PlacedBlock>;
   formulas: readonly PlacedFormula[];
+  /** Why the text's formulas could not be read, when the parser threw; else null. Then
+   * `formulas` is empty, so no formula anchor is guessed, and the editor shows the
+   * Source view (DocumentEditor), where the Rich view's marks do not arise. */
+  unread: string | null;
 }
 
 /** Place the blocks and formulas of `revision` in its text. */
@@ -68,7 +72,8 @@ export function placeRevision(revision: DocumentRevision): Placement {
     const last = lines[lines.length - 1]!;
     blocks.set(block.id, { block, lines, start: lines[0]!.at, end: last.at + last.length });
   }
-  const dialect = readDialect(text);
+  const { dialect, unread } = tryReadDialect(text);
+  if (dialect === null) return { revision, blocks, formulas: [], unread };
   const formulas: PlacedFormula[] = [
     ...[...dialect.spans.values()].map((span) => ({
       start: span.start,
@@ -79,7 +84,7 @@ export function placeRevision(revision: DocumentRevision): Placement {
       .filter((block) => block.kind === 'math')
       .map((block) => ({ start: block.start, end: block.end, tex: block.value })),
   ].sort((a, b) => a.start - b.start);
-  return { revision, blocks, formulas };
+  return { revision, blocks, formulas, unread };
 }
 
 /** The document offset of an offset in a block's own text. */

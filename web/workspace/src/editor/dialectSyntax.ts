@@ -67,6 +67,9 @@ export const DIALECT_ATOMS: readonly string[] = ['inlineMath', 'math', 'yaml', '
  */
 export interface Reading {
   dialect: Dialect | null;
+  /** Why the renderer's parser could not read the text, when that is why `dialect` is
+   * null; null when nothing was read for another reason, as while a document is written. */
+  unread: string | null;
 }
 
 /** micromark's codes for a line ending: a carriage return, a line feed, or both. */
