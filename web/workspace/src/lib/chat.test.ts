@@ -479,6 +479,34 @@ describe('the earlier runs of a conversation', () => {
     expect([view.earlier, view.opened, view.reading]).toEqual([2, 4, false]);
   });
 
+  it('shows the runs a reader left again, and the ones begun since', async () => {
+    const { reads } = session(14);
+    const shown = async (from: string, opened: number, further: boolean) => {
+      const feed = new ChatFeed(reads, () => further, { from, opened });
+      const { runs, ...view } = await feed.read();
+      return [runs.map((run) => run.run), view.earlier, view.opened, view.reading];
+    };
+    // Five of them earlier ones, wherever the reader was.
+    for (const further of [true, false])
+      expect(await shown('r03', 5, further)).toEqual([names(3, 14), 2, 5, false]);
+    // None they asked for: they keep what they read further up, and else see the newest.
+    expect(await shown('r08', 0, true)).toEqual([names(8, 14), 7, 0, false]);
+    expect(await shown('r08', 0, false)).toEqual([names(10, 14), 9, 0, false]);
+    // The oldest is not named any more.
+    expect(await shown('gone', 5, true)).toEqual([names(10, 14), 9, 0, false]);
+  });
+
+  it('says it is reading the earlier runs a reader left, until they are read', async () => {
+    const { state, reads } = session(12);
+    state.events.set(
+      'r07',
+      Array.from({ length: 5 * PAGE + 1 }, (_, index) => event(index + 1, 'model')),
+    );
+    const feed = new ChatFeed(reads, () => true, { from: 'r03', opened: 5 });
+    expect((await feed.read()).reading).toBe(true);
+    expect((await feed.read()).reading).toBe(false);
+  });
+
   it('adds no more and no less than that for each press', async () => {
     const { feed } = session(20);
     await feed.read();

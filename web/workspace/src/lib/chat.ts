@@ -264,12 +264,23 @@ export class ChatFeed {
   /** Read held messages again: a Resume queues them, as Send again queues one. */
   #recheck = false;
   #polls = 0;
+  /** How many runs from `#from` on had been added by `showEarlier` when the user left the
+   * page: they are again, once the first read names them. */
+  #again = 0;
 
   constructor(
     private readonly reads: ChatReads,
     /** Whether the oldest run shown is to stay when a run starts, asked at each read. */
     private readonly held: () => boolean = () => false,
-  ) {}
+    /** The oldest run shown and how many `showEarlier` had added, when the user left the
+     * page and has come back to it. */
+    left: { from: string; opened: number } | null = null,
+  ) {
+    if (!left) return;
+    this.#runs.set(left.from, { run: left.from, state: 'active', events: [] });
+    if (left.opened > 0) this.#from = left.from;
+    this.#again = left.opened;
+  }
 
   /** Read held messages again at the next poll (after Resume, Send again or Discard). */
   recheck(): void {
@@ -426,6 +437,10 @@ export class ChatFeed {
     if (named.every((run) => STARTED.test(run))) named.sort();
     this.#named = named;
     this.#earlier = this.#start(named);
+    if (named[this.#earlier] === this.#from)
+      for (const run of named.slice(this.#earlier, this.#earlier + this.#again))
+        this.#opened.set(run, false);
+    this.#again = 0;
     const shown = new Map<string, WatchedRun>();
     for (const run of named.slice(this.#earlier))
       shown.set(run, this.#runs.get(run) ?? { run, state: 'active', events: [] });
