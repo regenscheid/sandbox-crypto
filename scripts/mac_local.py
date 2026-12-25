@@ -556,8 +556,10 @@ def install(settings: Settings) -> None:
     version = run([installed, "--version"], capture=True) if installed else ""
     if installed and not pinned_version(version):
         raise SetupError(
-            f"Installed OpenShell is {version}; this helper needs {OPEN_SHELL_VERSION}. "
-            f"Upgrade it with OpenShell's installer: curl -LsSf {INSTALLER} | "
+            f"Installed OpenShell is {version}; this helper needs {OPEN_SHELL_VERSION}, "
+            "the last release with the microVM driver this Mac runs, which may be older "
+            "than the release you have. "
+            f"Replace it with OpenShell's installer: curl -LsSf {INSTALLER} | "
             f"OPENSHELL_VERSION=v{OPEN_SHELL_VERSION} sh (it reinstalls the Homebrew "
             "formula and restarts its gateway service); the VM state on the volume is kept"
         )
