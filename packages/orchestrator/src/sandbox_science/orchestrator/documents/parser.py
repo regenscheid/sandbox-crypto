@@ -871,4 +871,9 @@ def markdown(*, documents: bool = True, profile: str = PROFILE) -> MarkdownIt:
 
 def tokens(text: str, *, documents: bool = True, profile: str = PROFILE) -> list[Token]:
     """The tokens of ``text``, with positions recorded in their ``meta``."""
+    last = text[text.rfind("\n") + 1 :]
+    if ">" in last and not last.strip("> \t"):
+        # An empty line of a quote ends the text. The packages' rules for headings and
+        # containers read its first character, and without its line break it has none.
+        text += "\n"
     return markdown(documents=documents, profile=profile).parse(text, {})

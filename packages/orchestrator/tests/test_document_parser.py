@@ -110,6 +110,15 @@ def test_texts_at_the_browsers_limits(case: dict[str, Any]) -> None:
     assert found.count("link") // 2 + found.count("image") == case["links"]["server"]
 
 
+@pytest.mark.parametrize("last", [">", "> ", "\t>", "  >"])
+def test_a_text_may_end_in_an_empty_line_of_a_quote(last: str) -> None:
+    """In a chat message or a comment too, which have no containers but have tables."""
+    text = f"> | $a$ |\n> | --- |\n{last}"
+    for documents in (True, False):
+        found, ended = (parse(end, documents=documents) for end in (text, text + "\n"))
+        assert (found.text, found.blocks, found.spans) == (text, ended.blocks, ended.spans)
+
+
 def test_the_shared_cases_cover_the_profile() -> None:
     # LD-F2 lists what the cases must cover; the names say where.
     names = " ".join(case["name"] for case in _cases("documents.fixtures.json"))
