@@ -78,13 +78,17 @@
 <section class="permission" aria-label="A request waiting for your approval">
   <div class="permission-head">
     <h3>{visible(cardTitle(request))}</h3>
-    <span class="chips"
-      >{#if request.kind === 'mcp'}<span class="chip">{visible(request.server)}</span><span
-          class="chip mono">{visible(request.tool)}</span
-        >{:else}<span class="chip">{request.kind === 'network' ? 'Network' : 'Packages'}</span
-        >{/if}{#if request.effect}<span class="chip effect">{visible(request.effect)}</span
-        >{/if}</span
-    >
+    <span class="chips">
+      {#if request.kind === 'mcp'}<span class="chip">{visible(request.server)}</span><span
+          class="chip mono"
+        >
+          {visible(request.tool)}
+        </span>{:else}<span class="chip">
+          {request.kind === 'network' ? 'Network' : 'Packages'}
+        </span>{/if}{#if request.effect}<span class="chip effect">
+          {visible(request.effect)}
+        </span>{/if}
+    </span>
   </div>
   {#if request.child}
     <p class="asked-by">
@@ -146,16 +150,19 @@
         class:alone={scopes.length < 2}
         disabled={sending.busy}
         onclick={() => void send(chosen.id)}
-        >Allow <span class="scope">{chosen.id === 'once' ? 'once' : chosen.label}</span></button
-      >{#if scopes.length > 1}<button
+      >
+        Allow <span class="scope">{chosen.id === 'once' ? 'once' : chosen.label}</span>
+      </button>{#if scopes.length > 1}<button
           type="button"
           class="primary-button caret"
           aria-label="Choose how long to allow"
           aria-haspopup="menu"
           aria-expanded={menu}
           disabled={sending.busy}
-          onclick={() => (menu = !menu)}><Icon name="down" size={14} /></button
-        >{/if}
+          onclick={() => (menu = !menu)}
+        >
+          <Icon name="down" size={14} />
+        </button>{/if}
       {#if menu}
         <div class="scope-menu" role="menu">
           {#each scopes as item (item.id)}
@@ -170,13 +177,15 @@
                 scope = item.id;
                 menu = false;
               }}
-              ><span class="check"
-                >{#if chosen.id === item.id}<Icon name="check" size={14} />{/if}</span
-              ><span
-                ><strong>{item.label}</strong><small>{visible(item.detail)}</small
-                >{#if blocked}<small class="admin-only">{blocked}</small>{/if}</span
-              ></button
             >
+              <span class="check">
+                {#if chosen.id === item.id}<Icon name="check" size={14} />{/if}
+              </span><span>
+                <strong>{item.label}</strong><small>
+                  {visible(item.detail)}
+                </small>{#if blocked}<small class="admin-only">{blocked}</small>{/if}
+              </span>
+            </button>
           {/each}
         </div>
       {/if}

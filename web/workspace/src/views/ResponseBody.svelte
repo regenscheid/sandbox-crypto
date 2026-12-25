@@ -76,8 +76,10 @@
       onclick={() => {
         preview.invalidate();
         viewed = null;
-      }}>Show current explanation body</button
-    >{/if}
+      }}
+    >
+      Show current explanation body
+    </button>{/if}
   <p class="muted">
     Source corrections preserve the original decision and evidence above. A math check resolves only
     its math finding.

@@ -95,13 +95,13 @@
       </p>{/if}
     {#if plan && counts}
       <div class="plan-heading">
-        <span class="plan-status status-{plan.head.status}"
-          >{plan.head.status.replaceAll('_', ' ')}</span
-        >
-        <span class="muted"
-          >Version {plan.head.ref.version} · {authorLabel(plan.version.author)} ·
-          {formatTime(plan.version.recorded_at)}</span
-        >
+        <span class="plan-status status-{plan.head.status}">
+          {plan.head.status.replaceAll('_', ' ')}
+        </span>
+        <span class="muted">
+          Version {plan.head.ref.version} · {authorLabel(plan.version.author)} ·
+          {formatTime(plan.version.recorded_at)}
+        </span>
       </div>
       <p class="goal">{visible(plan.version.body.goal)}</p>
       <div class="progress">
@@ -126,12 +126,15 @@
           <label class="sr-only" for="plan-search">Search plan steps</label>
           <input id="plan-search" type="search" placeholder="Search steps" bind:value={search} />
           <label class="sr-only" for="plan-progress">Progress</label>
-          <select id="plan-progress" bind:value={statusFilter}
-            ><option value="all">All steps</option
-            >{#each ['pending', 'in_progress', 'completed', 'blocked', 'skipped'] as status}<option
-                value={status}>{status.replaceAll('_', ' ')}</option
-              >{/each}</select
-          >
+          <select id="plan-progress" bind:value={statusFilter}>
+            <option value="all">
+              All steps
+            </option>{#each ['pending', 'in_progress', 'completed', 'blocked', 'skipped'] as status}<option
+                value={status}
+              >
+                {status.replaceAll('_', ' ')}
+              </option>{/each}
+          </select>
         </div>
       {/if}
       {#each plan.version.body.phases as phase (phase.phase_id)}

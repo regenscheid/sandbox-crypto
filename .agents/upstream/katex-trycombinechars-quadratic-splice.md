@@ -2,7 +2,7 @@
 
 **Status.** Kept here, not filed upstream: filing is the user's call. Found on 2026-10-11 by the adversarial review of the workspace's math repairs (PR #61), with a CPU profile, and measured again for this note. The workspace no longer meets it: it shows a formula that defines a macro as written, and without definitions a formula's symbols are bounded by its length (docs/WORKSPACE.md, "Showing untrusted text").
 
-**Affects.** KaTeX 0.18.9 (npm), `tryCombineChars` in its build of `buildCommon` (`dist/katex.mjs`, line 4901 in that release).
+**Affects.** KaTeX 0.18.9 and 0.19.1 (npm), `tryCombineChars` in their build of `buildCommon` (`dist/katex.mjs`, lines 4901 and 4891). On 2026-12-25 the steps below took both 18 s, and KaTeX's `main` had the same function.
 
 ## Summary
 

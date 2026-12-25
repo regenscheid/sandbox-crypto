@@ -112,15 +112,18 @@
         type="button"
         disabled={groups.loading}
         onclick={() => readWindow(read!.next_candidates_before, [before, ...newer])}
-        >Older candidates</button
       >
+        Older candidates
+      </button>
     {/if}
     {#if before !== null}
       <button
         type="button"
         disabled={groups.loading}
-        onclick={() => readWindow(newer[0] ?? null, newer.slice(1))}>Newer candidates</button
+        onclick={() => readWindow(newer[0] ?? null, newer.slice(1))}
       >
+        Newer candidates
+      </button>
     {/if}
   </p>
 {/if}

@@ -68,10 +68,10 @@
 {#if lookalike.length}
   <div role="alert" class="frontier-warning">
     <p>
-      <strong
-        >These groups' conditions differ only in characters that look alike, so they are compared
-        apart. Each character outside plain ASCII is named by its code point:</strong
-      >
+      <strong>
+        These groups' conditions differ only in characters that look alike, so they are compared
+        apart. Each character outside plain ASCII is named by its code point:
+      </strong>
     </p>
     <ul>
       {#each lookalike as set, index (index)}

@@ -58,7 +58,7 @@
     folded={resolved(finding.status)}
     changed={refresh}
   />{/each}
-{#if panel.findings.next}<button disabled={busy} onclick={() => browser.findings.more()}
-    >Load more findings</button
-  >{/if}
+{#if panel.findings.next}<button disabled={busy} onclick={() => browser.findings.more()}>
+    Load more findings
+  </button>{/if}
 {#if panel.findings.error}<ErrorMessage error={panel.findings.error} />{/if}

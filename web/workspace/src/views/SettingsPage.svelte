@@ -57,14 +57,14 @@
         {#if project.model_cost.total !== null}
           <div class="tiles">
             <div class="tile">
-              <span class="muted">Last 24 hours</span><strong
-                >{formatCost(project.model_cost.last_day ?? 0)}</strong
-              >
+              <span class="muted">Last 24 hours</span><strong>
+                {formatCost(project.model_cost.last_day ?? 0)}
+              </strong>
             </div>
             <div class="tile">
-              <span class="muted">This project</span><strong
-                >{formatCost(project.model_cost.total)}</strong
-              >
+              <span class="muted">This project</span><strong>
+                {formatCost(project.model_cost.total)}
+              </strong>
             </div>
           </div>
           <p class="muted">{costSource(project.model_cost)}</p>

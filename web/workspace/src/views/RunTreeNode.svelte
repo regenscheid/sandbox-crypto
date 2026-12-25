@@ -34,16 +34,16 @@
   <p>
     <strong>{run.role === 'main' ? 'Main run' : 'Delegated run'}</strong>
     <a href={runHref(projectId, sessionId, run.name)}>{visible(run.run_id)}</a>:
-    <span class:running={run.state === 'running'} class:problem={run.state === 'interrupted'}
-      >{stateText(run)}</span
-    >
-    <span class="muted"
-      >· started {formatTime(run.started_at)} · model {run.alias
+    <span class:running={run.state === 'running'} class:problem={run.state === 'interrupted'}>
+      {stateText(run)}
+    </span>
+    <span class="muted">
+      · started {formatTime(run.started_at)} · model {run.alias
         ? visible(run.alias)
         : 'not recorded yet'}{limits ? ` · limits ${limits}` : ''}{run.kept
         ? ''
-        : ' · record not kept yet'}</span
-    >
+        : ' · record not kept yet'}
+    </span>
   </p>
   {#if run.delegation !== null}
     {#if delegation}

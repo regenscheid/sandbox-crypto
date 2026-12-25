@@ -295,12 +295,13 @@
           class:active={tab === choice}
           aria-current={tab === choice ? 'page' : undefined}
           onclick={() => choose(choice as typeof tab)}
-          >{choice === 'context'
+        >
+          {choice === 'context'
             ? 'Current context'
             : choice === 'history'
               ? 'Original history'
-              : choice.slice(0, 1).toUpperCase() + choice.slice(1)}</button
-        >
+              : choice.slice(0, 1).toUpperCase() + choice.slice(1)}
+        </button>
       {/each}
     </nav>
     <div class="context-body">
@@ -315,9 +316,9 @@
               Loaded {usageRows.length} of {totalCalls} archived model calls. The graph and cache statistics
               cover the loaded prefix only.
             </p>
-            <button type="button" disabled={usageLoading} onclick={() => void loadUsage()}
-              >{usageLoading ? 'Loading usage…' : 'Load more usage'}</button
-            >{/if}
+            <button type="button" disabled={usageLoading} onclick={() => void loadUsage()}>
+              {usageLoading ? 'Loading usage…' : 'Load more usage'}
+            </button>{/if}
           {#if usageError}<ErrorMessage error={usageError} />{/if}
           {#if usage.points.length}
             <svg
@@ -388,8 +389,9 @@
             type="button"
             disabled={foldsLoading || foldsNext === null}
             onclick={() => void loadFolds()}
-            >{foldsLoading ? 'Loading summaries…' : 'Load more archived summaries'}</button
-          >{/if}
+          >
+            {foldsLoading ? 'Loading summaries…' : 'Load more archived summaries'}
+          </button>{/if}
         {#if foldsError}<ErrorMessage error={foldsError} />
           <p class="muted">
             The full fold summary remains archived; this view could not load it.
@@ -408,9 +410,9 @@
           {#if folds.retired.length}<h4>Retired markers</h4>
             <ul>
               {#each folds.retired as marker}<li>
-                  {marker.text}: {marker.count} markers {#if marker.href}<a href={marker.href}
-                      >Open record</a
-                    >{/if}
+                  {marker.text}: {marker.count} markers {#if marker.href}<a href={marker.href}>
+                      Open record
+                    </a>{/if}
                 </li>{/each}
             </ul>{/if}
         {:else if !foldsLoaded}<p>Fold records in the archive have not been loaded yet.</p>
@@ -434,47 +436,52 @@
             void load(true);
           }}
         >
-          <label
-            >History scope <select
+          <label>
+            History scope <select
               value={scope}
               onchange={(event) => (scope = event.currentTarget.value as typeof scope)}
             >
               <option value="attempt">Selected attempt</option>
               <option value="agent">This agent across continuations</option>
-            </select></label
-          >
+            </select>
+          </label>
           <label>Search text <input type="search" bind:value={query} maxlength="128" /></label>
-          <label
-            >Role <select value={role} onchange={(event) => (role = event.currentTarget.value)}
-              ><option value="">All</option><option value="user">User/platform</option><option
-                value="assistant">Assistant</option
-              ><option value="tool">Tool</option></select
-            ></label
-          >
+          <label>
+            Role <select value={role} onchange={(event) => (role = event.currentTarget.value)}>
+              <option value="">All</option><option value="user">User/platform</option><option
+                value="assistant"
+              >
+                Assistant
+              </option><option value="tool">Tool</option>
+            </select>
+          </label>
           <label>Kind <input bind:value={kind} placeholder="Any kind" maxlength="32" /></label>
-          <label class="check"
-            ><input type="checkbox" bind:checked={includeDerived} /> Include derived fold/state records</label
-          >
+          <label class="check">
+            <input type="checkbox" bind:checked={includeDerived} /> Include derived fold/state records
+          </label>
           <button type="submit">Search retained history</button>
-          <button type="button" disabled={scanning} onclick={() => void searchAll()}
-            >Search all pages</button
-          >
-          {#if scanning || loading}<button type="button" onclick={stopSearch}>Stop search</button
-            >{/if}
+          <button type="button" disabled={scanning} onclick={() => void searchAll()}>
+            Search all pages
+          </button>
+          {#if scanning || loading}<button type="button" onclick={stopSearch}>
+              Stop search
+            </button>{/if}
         </form>
         {#if scanPause}<p class="notice">{scanPause}</p>{/if}
         {#if loaded && nextAfter !== null && !loading}<button
             type="button"
-            onclick={() => void searchAll(false)}>Continue automatic search</button
-          >{/if}
+            onclick={() => void searchAll(false)}
+          >
+            Continue automatic search
+          </button>{/if}
         {#if coverage}<p class="muted">{coverage}</p>{/if}
         {#if indexPending}<p class="notice">
             Some original messages are not indexed yet. These results are partial; a miss is not a
             complete negative result.
           </p>
-          <button type="button" disabled={indexing || loading} onclick={() => void indexBatch()}
-            >{indexing ? 'Indexing…' : 'Index next batch of original text'}</button
-          >
+          <button type="button" disabled={indexing || loading} onclick={() => void indexBatch()}>
+            {indexing ? 'Indexing…' : 'Index next batch of original text'}
+          </button>
         {/if}
         {#if unsearchedCalls}<p class="muted">
             {unsearchedCalls} oversized tool-call field(s) in scanned messages were omitted from text
@@ -519,8 +526,9 @@
               type="button"
               disabled={loading}
               onclick={() => void load(false)}
-              >{loading ? 'Loading…' : 'Continue search / more messages'}</button
-            >{/if}
+            >
+              {loading ? 'Loading…' : 'Continue search / more messages'}
+            </button>{/if}
         {/if}
       {/if}
     </div>

@@ -170,13 +170,17 @@
       type="button"
       role="tab"
       aria-selected={group === 'results'}
-      onclick={() => (group = 'results')}>Results</button
-    ><button
+      onclick={() => (group = 'results')}
+    >
+      Results
+    </button><button
       type="button"
       role="tab"
       aria-selected={group === 'files'}
-      onclick={() => (group = 'files')}>All files</button
+      onclick={() => (group = 'files')}
     >
+      All files
+    </button>
   </div>
   <label class="sr-only" for="artifact-search">Path contains</label>
   <input
@@ -219,10 +223,11 @@
                 class="sort-button"
                 class:sorted={sortKey === column.key}
                 onclick={() => sortBy(column.key)}
-                ><span>{column.label}</span><span aria-hidden="true" class="arrow"
-                  >{sortKey === column.key ? (direction === 'asc' ? '↑' : '↓') : '↕'}</span
-                ></button
               >
+                <span>{column.label}</span><span aria-hidden="true" class="arrow">
+                  {sortKey === column.key ? (direction === 'asc' ? '↑' : '↓') : '↕'}
+                </span>
+              </button>
               <button
                 type="button"
                 class="resize-handle"
@@ -230,8 +235,9 @@
                 title="Drag, or use the arrow keys"
                 onpointerdown={(event) => resize(column.key, event)}
                 onkeydown={(event) => resizeByKey(column.key, event)}
-                ><span aria-hidden="true"></span></button
               >
+                <span aria-hidden="true"></span>
+              </button>
             </div>
           {/each}
         </div>
@@ -251,11 +257,11 @@
           >
             {#each columns as column (column.key)}
               <div role="cell" class="cell">
-                {#if column.key === 'name'}<span class="file-name"><bdi>{path.name}</bdi></span
-                  ><span class="file-folder"><bdi>{path.folder || '/'}</bdi></span>{:else}{cell(
-                    entry,
-                    column.key,
-                  )}{/if}
+                {#if column.key === 'name'}<span class="file-name">
+                    <bdi>{path.name}</bdi>
+                  </span><span class="file-folder">
+                    <bdi>{path.folder || '/'}</bdi>
+                  </span>{:else}{cell(entry, column.key)}{/if}
               </div>
             {/each}
           </div>
@@ -278,13 +284,15 @@
         {#if artifacts.next !== null}<button
             type="button"
             disabled={artifacts.loading}
-            onclick={() => list.more()}>Show more</button
-          >{/if}
-        {#if artifacts.items.length}<span class="muted"
-            >{artifacts.items.length} files loaded{artifacts.next !== null
+            onclick={() => list.more()}
+          >
+            Show more
+          </button>{/if}
+        {#if artifacts.items.length}<span class="muted">
+            {artifacts.items.length} files loaded{artifacts.next !== null
               ? '; sorting orders the files loaded'
-              : ''}</span
-          >{/if}
+              : ''}
+          </span>{/if}
       </div>
     </section>
     <aside class="details" aria-label="Selected file" hidden={compact}>
@@ -292,11 +300,11 @@
         {@const path = splitPath(chosen.path)}
         <div>
           <strong class="details-name"><bdi>{path.name}</bdi></strong>
-          <small class="muted"
-            ><bdi>{path.folder || '/'}</bdi> · {kindText(chosen)} · {chosen.deleted
+          <small class="muted">
+            <bdi>{path.folder || '/'}</bdi> · {kindText(chosen)} · {chosen.deleted
               ? 'deleted'
-              : sizeText(chosen.size)}</small
-          >
+              : sizeText(chosen.size)}
+          </small>
         </div>
         <div class="details-actions">
           <button type="button" class="primary-button" onclick={() => (opened = true)}>Open</button>
@@ -304,8 +312,9 @@
               class="button-link"
               download
               href={`/api/v0/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(chosen.artifact_id)}/revisions/${chosen.revision}/content?sha256=${encodeURIComponent(chosen.sha256)}`}
-              >Download</a
-            >{/if}
+            >
+              Download
+            </a>{/if}
         </div>
         <dl class="facts">
           <dt>Revision</dt>

@@ -29,9 +29,9 @@
 
 <h2>Best known at a time</h2>
 <p>
-  <label
-    >The best known results at <input type="datetime-local" step="1" bind:value={local} /></label
-  >
+  <label>
+    The best known results at <input type="datetime-local" step="1" bind:value={local} />
+  </label>
   <button type="button" disabled={read.loading} onclick={show}>Show</button>
 </p>
 {#if problem}<p class="problem" role="alert">{problem}</p>{/if}
@@ -47,8 +47,9 @@
             ? ', '
             : ''}{#if ENTRY_NAME.test(member.handle)}<a
               href={ledgerEntryHref(projectId, member.handle, member.revision)}
-              >{member.handle} r{member.revision}</a
-            >{:else}{member.handle} r{member.revision}{/if}{:else}none{/each}{group.more
+            >
+              {member.handle} r{member.revision}
+            </a>{:else}{member.handle} r{member.revision}{/if}{:else}none{/each}{group.more
           ? ` and ${group.more} more`
           : ''}
       </li>

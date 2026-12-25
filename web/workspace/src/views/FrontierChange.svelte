@@ -17,8 +17,9 @@
 
 {#snippet entry(handle: string, revision?: number)}{#if ENTRY_NAME.test(handle)}<a
       href={ledgerEntryHref(projectId, handle, revision)}
-      >{handle}{revision === undefined ? '' : ` r${revision}`}</a
-    >{:else}{handle}{revision === undefined ? '' : ` r${revision}`}{/if}{/snippet}
+    >
+      {handle}{revision === undefined ? '' : ` r${revision}`}
+    </a>{:else}{handle}{revision === undefined ? '' : ` r${revision}`}{/if}{/snippet}
 
 <li>
   <p>

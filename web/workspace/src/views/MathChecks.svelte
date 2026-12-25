@@ -40,14 +40,15 @@
         </p>{/if}
     </li>{/each}
 </ul>
-{#if panel.checks.next}<button onclick={() => browser.checks.more()}>Load more math checks</button
-  >{/if}
+{#if panel.checks.next}<button onclick={() => browser.checks.more()}>
+    Load more math checks
+  </button>{/if}
 {#if panel.checks.error}<ErrorMessage error={panel.checks.error} />{/if}
 {#if panel.math.items.length}<h4>Mechanical evidence and author provenance</h4>
   <pre aria-label="Document math check">{panel.math.items.join('\n')}</pre>
-  {#if panel.math.next !== null}<button onclick={() => browser.math.more()}
-      >Read next math evidence page</button
-    >{/if}{/if}
+  {#if panel.math.next !== null}<button onclick={() => browser.math.more()}>
+      Read next math evidence page
+    </button>{/if}{/if}
 {#if panel.math.error}<ErrorMessage error={panel.math.error} />{/if}
 
 <style>

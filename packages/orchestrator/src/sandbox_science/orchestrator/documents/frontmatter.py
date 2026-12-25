@@ -17,10 +17,11 @@ text is kept as it is.
 Macros are passed to KaTeX, which expands them as it renders, and a few short ones that
 use one another can expand into a great many characters. So a macro is left out, with a
 warning, when its definition defines another (as ``\\def`` does), uses one of its
-arguments more than once (which would let it multiply what it is given), expands into
-itself, or expands to more than ``MAX_EXPANDED`` characters with the macros it uses
-expanded too. The browser checks the same as it renders, and bounds what each formula's
-macros expand to in all (web/workspace/src/lib/macros.ts).
+arguments more than once (which would let it multiply what it is given), has a command
+that KaTeX runs only when trusted (as ``\\href``), expands into itself, or expands to more
+than ``MAX_EXPANDED`` characters with the macros it uses expanded too. The browser checks
+the same as it renders, and bounds what each formula's macros expand to in all
+(web/workspace/src/lib/macros.ts).
 """
 
 from __future__ import annotations
@@ -64,6 +65,21 @@ _DEFINITIONS: Final = frozenset(
     }
 )
 """Commands that define macros, as the browser refuses them in a formula."""
+
+_TRUSTED_ONLY: Final = frozenset(
+    {
+        "\\href",
+        "\\url",
+        "\\includegraphics",
+        "\\htmlClass",
+        "\\htmlId",
+        "\\htmlStyle",
+        "\\htmlData",
+    }
+)
+"""Commands KaTeX runs only when trusted, which the browser never does. In a formula that
+uses a macro with one, KaTeX could define macros that the browser's check does not see
+(web/workspace/src/lib/texDefinitions.ts)."""
 
 
 class NoAliases(yaml.SafeLoader):
@@ -135,11 +151,14 @@ def bounded_macros(macros: dict[str, str], problems: list[str]) -> dict[str, str
     """The macros without those that define others or expand without bound."""
     kept: dict[str, str] = {}
     for name, body in macros.items():
-        defines = next(
-            (found[0] for found in _CONTROL.finditer(body) if found[0] in _DEFINITIONS), None
-        )
+        commands = [found[0] for found in _CONTROL.finditer(body)]
+        defines = next((command for command in commands if command in _DEFINITIONS), None)
         if defines is not None:
             problems.append(f"macro {name} defines another ({defines}): it is left out")
+            continue
+        trusted = next((command for command in commands if command in _TRUSTED_ONLY), None)
+        if trusted is not None:
+            problems.append(f"macro {name} uses {trusted}, which is off here: it is left out")
             continue
         arguments = [found[1] for found in _ARGUMENT.finditer(body.replace("##", ""))]
         repeated = next((number for number in arguments if arguments.count(number) > 1), None)

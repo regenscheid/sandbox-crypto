@@ -54,8 +54,10 @@
   class:primary-button={primary}
   aria-disabled={loading}
   aria-busy={loading}
-  onclick={() => void open()}>{loading ? 'Loading context…' : label}</button
+  onclick={() => void open()}
 >
+  {loading ? 'Loading context…' : label}
+</button>
 {#if error}<ErrorMessage {error} />{/if}
 {#if opened}<ContextInspector
     run={record}

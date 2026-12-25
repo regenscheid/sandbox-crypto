@@ -118,8 +118,10 @@
       class="library-rail"
       aria-label="Show the document list"
       title="Show the document list"
-      onclick={() => (listOpen = true)}>Documents »</button
+      onclick={() => (listOpen = true)}
     >
+      Documents »
+    </button>
   {/if}
   <section class="library" aria-label="Library" hidden={!listOpen && !compact}>
     <div class="library-head">
@@ -129,8 +131,10 @@
             type="button"
             role="tab"
             aria-selected={where === value}
-            onclick={() => (where = value)}>{label}</button
+            onclick={() => (where = value)}
           >
+            {label}
+          </button>
         {/each}
       </div>
       {#if !compact}<button
@@ -138,8 +142,10 @@
           class="icon-button"
           aria-label="Hide the document list"
           title="Hide the document list"
-          onclick={() => (listOpen = false)}>«</button
-        >{/if}
+          onclick={() => (listOpen = false)}
+        >
+          «
+        </button>{/if}
     </div>
     <PollStatus phase={view.phase} hasData={view.data !== null} what="Documents" />
     {#each shown as item (item.document_id)}
@@ -150,11 +156,11 @@
         onclick={() => (open ? open(item.document_id) : (selected = item.document_id))}
       >
         <strong>{visible(item.title || item.name)}</strong>
-        <small
-          >{where_(item)} · revision {item.head} · {today(item.created_at)
+        <small>
+          {where_(item)} · revision {item.head} · {today(item.created_at)
             ? clock(item.created_at)
-            : formatTime(item.created_at)}</small
-        >
+            : formatTime(item.created_at)}
+        </small>
       </button>
     {:else}
       {#if view.data}<p class="empty-note">

@@ -152,9 +152,9 @@
       <!-- The platform's own prompt to go on with an open plan: folded, as steps are. -->
       <li class="continuation">
         <details>
-          <summary
-            ><Icon name="chevron" size={14} class="chevron" /><span>Continuation</span></summary
-          >
+          <summary>
+            <Icon name="chevron" size={14} class="chevron" /><span>Continuation</span>
+          </summary>
           <div class="continuation-text">
             <Markdown source={item.text} pins={item.pins} {projectId} />
           </div>

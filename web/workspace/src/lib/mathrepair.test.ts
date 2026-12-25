@@ -2,10 +2,13 @@
 // The deterministic repairs, the Unicode approximation and the recovery ladder. Adapted
 // from cscience-crypto's test/unit/web-math.test.mjs, contributed under the MIT License by
 // its author; the tests after the original's are this project's own.
-import { describe, expect, it } from 'vitest';
+import katex from 'katex';
+import katexSource from 'katex/dist/katex.mjs?raw';
+import { describe, expect, it, vi } from 'vitest';
 import { ApiError, type MathRepairAnswer, type MathRepairRequest } from './api';
 import { Kept } from './kept';
 import { describeError } from './mathErrors';
+import { KATEX_OPTIONS } from './mathoptions';
 import {
   OutOfTime,
   recoveredHtml,
@@ -100,7 +103,7 @@ describe('deterministic LaTeX repairs', () => {
   });
 
   it("repairs what KaTeX's own errors point to", () => {
-    // The messages of the KaTeX this workspace uses (0.18.9).
+    // The messages of the KaTeX this workspace uses (0.19.1).
     expect(
       repairTex(
         '\\frac{a}{b',
@@ -175,6 +178,37 @@ describe('commands the repairs never make', () => {
     expect(definesMacros('\\verb\n\\def\\a{x}\r\n')).toBe('def');
   });
 
+  it('miss no definition that KaTeX runs, whichever command the % follows', () => {
+    // KaTeX reads % as a character in the arguments of a few commands, and a release can add
+    // some, as 0.19.1 did: so each command that the installed one names is tried.
+    const names = new Set(
+      [...katexSource.matchAll(/(["'])\\\\([a-zA-Z@]+)\1/g)].map((match) => match[2]!),
+    );
+    expect(names.size).toBeGreaterThan(900);
+    // \message, \errmessage and \show print their arguments.
+    const quiet = [vi.spyOn(console, 'log'), vi.spyOn(console, 'error')];
+    for (const spy of quiet) spy.mockImplementation(() => {});
+    const missed: string[] = [];
+    let defined = 0;
+    for (const name of names) {
+      for (const use of ['{a=%}{x}', '{x}{%}', '[%]{x}']) {
+        const tex = `\\${name}${use}\\gdef\\a{x}`;
+        const macros: Record<string, string> = {};
+        try {
+          katex.renderToString(tex, { ...KATEX_OPTIONS, macros });
+        } catch {
+          // A command that cannot stand here.
+        }
+        if (!('\\a' in macros)) continue;
+        defined += 1;
+        if (definesMacros(tex) === null) missed.push(tex);
+      }
+    }
+    for (const spy of quiet) spy.mockRestore();
+    expect(defined).toBeGreaterThan(0);
+    expect(missed).toEqual([]);
+  });
+
   it('read % with a combining mark as KaTeX does: a token, not a comment', () => {
     // The third review's bypass: KaTeX reads `%\u0301` as one token, which these macros skip
     // or peek at unparsed, and then defines.
@@ -192,7 +226,7 @@ describe('commands the repairs never make', () => {
   });
 
   it("find every definer KaTeX's own lexer finds (the review's fuzz)", () => {
-    // KaTeX 0.18.9's token pattern and comment rule (src/Lexer.ts, MIT License), unchanged,
+    // KaTeX 0.19.1's token pattern and comment rule (src/Lexer.ts, MIT License), unchanged,
     // as the reference: a stream of its tokens that holds a definer, where definesMacros
     // finds none, would be a way past the refusal.
     const space = '[ \r\n\t]';
@@ -263,20 +297,21 @@ describe('commands the repairs never make', () => {
       '\\\\',
     ];
     let seed = 12345;
-    const random = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+    // Math.imul: a product of doubles loses its low bits, and then the numbers repeat.
+    const random = () => (seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff) / 0x80000000;
     const misses: string[] = [];
-    let checked = 0;
+    const checked = new Set<string>();
     for (let n = 0; n < 300_000; n += 1) {
       const length = 1 + Math.floor(random() * 12);
       let tex = '';
       for (let i = 0; i < length; i += 1) tex += alphabet[Math.floor(random() * alphabet.length)];
       const stream = tokens(tex);
       if (stream === null) continue;
-      checked += 1;
+      checked.add(tex);
       if (stream.some((token) => definers.has(token)) && definesMacros(tex) === null)
         misses.push(tex);
     }
-    expect(checked).toBeGreaterThan(200_000);
+    expect(checked.size).toBeGreaterThan(200_000);
     expect(misses.slice(0, 5)).toEqual([]);
   });
 

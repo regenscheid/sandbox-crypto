@@ -81,8 +81,10 @@
       aria-selected={selected === null}
       tabindex={selected === null ? 0 : -1}
       onclick={() => (selected = null)}
-      onkeydown={(event) => moveTab(event, null)}>All documents</button
+      onkeydown={(event) => moveTab(event, null)}
     >
+      All documents
+    </button>
     {#each opened as id (id)}
       <div class="document-tab" class:active={selected === id} role="presentation">
         <button
@@ -93,14 +95,18 @@
           tabindex={selected === id ? 0 : -1}
           title={label(id)}
           onclick={() => (selected = id)}
-          onkeydown={(event) => moveTab(event, id)}>{label(id)}</button
+          onkeydown={(event) => moveTab(event, id)}
         >
+          {label(id)}
+        </button>
         <button
           class="document-tab-close"
           aria-label={`Close ${label(id)}`}
           title="Close tab; draft is retained"
-          onclick={() => close(id)}>×</button
+          onclick={() => close(id)}
         >
+          ×
+        </button>
       </div>
     {/each}
   </div>
@@ -112,13 +118,13 @@
     hidden={selected !== null}
   >
     <div class="document-filter-row">
-      <label
-        >Show <select bind:value={kind}
-          ><option value="documents">Documents</option><option value="uploads"
-            >Uploaded files</option
-          ></select
-        ></label
-      >
+      <label>
+        Show <select bind:value={kind}>
+          <option value="documents">Documents</option><option value="uploads">
+            Uploaded files
+          </option>
+        </select>
+      </label>
     </div>
     {#if kind === 'documents'}
       <!-- The Documents page, narrower: the session's and the shared documents, or the
@@ -126,16 +132,15 @@
       <DocumentsPage {projectId} {sessionId} compact {open} />
     {:else}
       <div class="document-filters">
-        <label class="document-search"
-          >Search
+        <label class="document-search">
+          Search
           <input type="search" bind:value={query} placeholder="Search file names…" />
         </label>
-        <label
-          >Sort <select bind:value={sort}
-            ><option value="newest">Newest created</option><option value="name">Name A–Z</option
-            ></select
-          ></label
-        >
+        <label>
+          Sort <select bind:value={sort}>
+            <option value="newest">Newest created</option><option value="name">Name A–Z</option>
+          </select>
+        </label>
       </div>
       <SessionUploads {projectId} {sessionId} {open} {query} {sort} />
     {/if}

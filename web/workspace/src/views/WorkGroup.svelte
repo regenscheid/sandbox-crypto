@@ -75,16 +75,17 @@
 {#snippet label(call: StepCall)}
   {@const shown = rowLabel(call)}
   {#if shown.says}
-    <span class="row-label" title="The agent's words for this call: its account, not an instruction"
-      ><span class="row-says">says</span>
-      <span class="row-purpose" aria-label={`The agent says: ${shown.text}`}>{shown.text}</span
-      ></span
+    <span
+      class="row-label"
+      title="The agent's words for this call: its account, not an instruction"
     >
+      <span class="row-says">says</span>
+      <span class="row-purpose" aria-label={`The agent says: ${shown.text}`}>{shown.text}</span>
+    </span>
   {:else}
-    <span class="row-label"
-      ><code>{shown.tool}</code>{#if shown.text}<span class="row-argument">{shown.text}</span
-        >{/if}</span
-    >
+    <span class="row-label">
+      <code>{shown.tool}</code>{#if shown.text}<span class="row-argument">{shown.text}</span>{/if}
+    </span>
   {/if}
 {/snippet}
 
@@ -97,9 +98,9 @@
         <span class="muted">· {summary}</span>
         <Icon name="chevron" size={14} class="chevron" />
       </button>
-      {#if subagents && showAgents}<button type="button" class="link-button" onclick={showAgents}
-          >{subagents}</button
-        >{/if}
+      {#if subagents && showAgents}<button type="button" class="link-button" onclick={showAgents}>
+          {subagents}
+        </button>{/if}
     </div>
     {#if liveOpen && (recent.length || thinking)}
       <ol class="live-calls">
@@ -107,16 +108,19 @@
           <li>
             <span class="step-time">{clock(at)}</span>
             {@render label(call)}
-            {#if !call.done && approval === call.name}<span class="pill warn">waiting for you</span
-              >{:else if !call.done}<span class="pill running"
-                >{glossText(call, elapsed(at, now))}</span
-              >{:else if callFailed(call)}<span class="pill failed">{glossText(call)}</span
-              >{:else}<span class="pill">{glossText(call)}</span>{/if}
+            {#if !call.done && approval === call.name}<span class="pill warn">
+                waiting for you
+              </span>{:else if !call.done}<span class="pill running">
+                {glossText(call, elapsed(at, now))}
+              </span>{:else if callFailed(call)}<span class="pill failed">
+                {glossText(call)}
+              </span>{:else}<span class="pill">{glossText(call)}</span>{/if}
           </li>
         {/each}
         {#if thinking}<li>
-            <span class="step-time">—</span><span class="live-what">The agent is thinking…</span
-            ><span class="pill waiting">next</span>
+            <span class="step-time">—</span><span class="live-what">
+              The agent is thinking…
+            </span><span class="pill waiting">next</span>
           </li>{/if}
       </ol>
     {/if}
@@ -143,19 +147,19 @@
                   <details class="call-row">
                     <summary class="row-toggle">
                       {@render label(call)}
-                      <span class="row-gloss" class:failed={callFailed(call)}
-                        >{glossText(call)}</span
-                      >
+                      <span class="row-gloss" class:failed={callFailed(call)}>
+                        {glossText(call)}
+                      </span>
                     </summary>
                     <div class="call-card">
                       <div class="call-head">
-                        <code>{visible(call.name)}</code><span class="muted"
-                          >{call.done
+                        <code>{visible(call.name)}</code><span class="muted">
+                          {call.done
                             ? call.outcome
                               ? ` · ${visible(call.outcome)}`
                               : ''
-                            : ' · no result recorded'}</span
-                        >
+                            : ' · no result recorded'}
+                        </span>
                       </div>
                       {#if call.arguments}<pre class="call-args">{visible(
                             call.arguments,

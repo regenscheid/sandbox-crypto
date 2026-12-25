@@ -43,8 +43,9 @@
       <a href={ledgerEntryHref(projectId, entry.handle)} onclick={onselect}>{entry.handle}</a>
       {#if entry.origin === 'published'}<span class="muted">published</span>{/if}
       {#if entry.asserted_only}<span class="muted">asserted only</span>{/if}
-      {#if entry.open_flags > 0}<strong class="flagged">{openFlagsText(entry.open_flags)}</strong
-        >{/if}
+      {#if entry.open_flags > 0}<strong class="flagged">
+          {openFlagsText(entry.open_flags)}
+        </strong>{/if}
       <StandingBadge {projectId} standing={entry.standing} tags={entryTags(entry)} />
       <p>{entry.title}</p>
       <p class="muted">r{entry.revision} · {formatTime(entry.updated)}</p>

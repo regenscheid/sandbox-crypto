@@ -22,18 +22,18 @@
   <ul class="gate">
     {#each gate.clauses as clause (clause.clause)}
       <li>
-        <strong class:holds={clause.holds} class:fails={!clause.holds}
-          >{clause.holds ? 'Holds' : 'Not yet'}</strong
-        >: {CLAUSE_WORDS[clause.clause]}. <span class="muted">{clause.reason}</span>
+        <strong class:holds={clause.holds} class:fails={!clause.holds}>
+          {clause.holds ? 'Holds' : 'Not yet'}
+        </strong>: {CLAUSE_WORDS[clause.clause]}. <span class="muted">{clause.reason}</span>
       </li>
     {/each}
   </ul>
 {/if}
 {#snippet decision(item: GateView['decisions'][number])}
   <li>
-    {#if ENTRY_NAME.test(item.handle)}<a href={ledgerEntryHref(projectId, item.handle)}
-        >{item.handle}</a
-      >{:else}{item.handle}{/if}
+    {#if ENTRY_NAME.test(item.handle)}<a href={ledgerEntryHref(projectId, item.handle)}>
+        {item.handle}
+      </a>{:else}{item.handle}{/if}
     r{item.revision}, {statusText(item.status)}: {item.title}
     <span class="muted">({authorText(item.author)})</span>
   </li>

@@ -129,23 +129,23 @@
   </h4>
   <p class="muted">
     Sealed in this browser to the deployment's key before it is sent: the workspace and control see
-    only the envelope, and nothing shows a value again. The registrar puts it into the provider <code
-      >{visible(opened.provider)}</code
-    >.
+    only the envelope, and nothing shows a value again. The registrar puts it into the provider <code>
+      {visible(opened.provider)}
+    </code>.
   </p>
   {#each keys as key (key)}
     {@const headers = Object.entries(opened.headers)
       .filter(([, named]) => named === key)
       .map(([header]) => header)}
-    <label
-      >{key}
-      <span class="muted"
-        >sent as {headers.map(visible).join(', ')}{opened.scheme
+    <label>
+      {key}
+      <span class="muted">
+        sent as {headers.map(visible).join(', ')}{opened.scheme
           ? ` after ${visible(opened.scheme)}`
-          : ''}</span
-      >
-      <SecretField bind:value={values[key]} onenter={() => void submit()} /></label
-    >
+          : ''}
+      </span>
+      <SecretField bind:value={values[key]} onenter={() => void submit()} />
+    </label>
   {/each}
   {#if opened.rotation}<p class="muted" role="note">
       A rotation is not a revocation: a connector sandbox already running may keep the old value for
@@ -168,16 +168,20 @@
       type="button"
       class="primary-button"
       disabled={busy || moved}
-      onclick={() => void submit()}>{busy ? 'Sealing…' : 'Seal and set'}</button
+      onclick={() => void submit()}
     >
+      {busy ? 'Sealing…' : 'Seal and set'}
+    </button>
     <button
       type="button"
       disabled={busy}
       onclick={() => {
         empty();
         cancel();
-      }}>Cancel</button
+      }}
     >
+      Cancel
+    </button>
   </div>
 </div>
 

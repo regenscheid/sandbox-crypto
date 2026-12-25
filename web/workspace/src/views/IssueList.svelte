@@ -31,12 +31,13 @@
   <a href={ledgerHref(projectId)}>Ledger</a> /
 </nav>
 <h1>Issues</h1>
-<label
-  >Status <select bind:value={status}>
-    {#each STATUSES.issue as option (option)}<option value={option}>{statusText(option)}</option
-      >{/each}
-  </select></label
->
+<label>
+  Status <select bind:value={status}>
+    {#each STATUSES.issue as option (option)}<option value={option}>
+        {statusText(option)}
+      </option>{/each}
+  </select>
+</label>
 
 {#if !issues.items.length && !issues.loading && !issues.error}
   <p>No {statusText(status)} issues.</p>

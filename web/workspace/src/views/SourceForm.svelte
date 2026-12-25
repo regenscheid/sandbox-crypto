@@ -97,31 +97,27 @@
 <form class="source-form" onsubmit={submit}>
   <h4>{adding ? 'Add a skill source' : `Change ${source?.name}`}</h4>
   {#if adding}
-    <label
-      >Name <input
+    <label>
+      Name <input
         bind:value={name}
         required
         maxlength="64"
         pattern="[a-z0-9\-]+"
         title="Lower-case letters, digits and '-': its skills' source name"
-      /></label
-    >
+      />
+    </label>
   {/if}
-  <label
-    >Git URL <input
-      bind:value={git}
-      required
-      placeholder="https://github.com/OWNER/REPOSITORY"
-    /></label
-  >
+  <label>
+    Git URL <input bind:value={git} required placeholder="https://github.com/OWNER/REPOSITORY" />
+  </label>
   <label>Ref <input bind:value={ref} placeholder="a branch, a tag or a full commit hash" /></label>
-  <label
-    >The pack's directory <input bind:value={path} placeholder="(the repository's top)" /></label
-  >
-  <label class="check"
-    ><input type="checkbox" bind:checked={modelPass} /> Run the model pass on its imports (topics and
-    short descriptions, within a fetch's budget)</label
-  >
+  <label>
+    The pack's directory <input bind:value={path} placeholder="(the repository's top)" />
+  </label>
+  <label class="check">
+    <input type="checkbox" bind:checked={modelPass} /> Run the model pass on its imports (topics and short
+    descriptions, within a fetch's budget)
+  </label>
   <p class="muted">
     {adding ? 'A new source is pinned in no project. ' : ''}Nothing fetches it until an admin asks,
     and only from an {fetchedOrigins(overview.source_schemes, 'or')} origin whose host the operator's
@@ -134,15 +130,15 @@
   {#if moved}<p class="problem" role="alert">
       {source?.name ?? 'The source'} changed since this form read it, and nothing was saved: another admin,
       the CLI or a file changed it.
-      <button type="button" class="link-button" onclick={reload}
-        >Reload the form with its current values</button
-      >
+      <button type="button" class="link-button" onclick={reload}>
+        Reload the form with its current values
+      </button>
     </p>{/if}
   {#if failure}<ErrorMessage error={failure} />{/if}
   <div class="buttons">
-    <button type="submit" class="primary-button" disabled={busy || moved}
-      >{busy ? 'Saving…' : adding ? 'Add source' : 'Save'}</button
-    >
+    <button type="submit" class="primary-button" disabled={busy || moved}>
+      {busy ? 'Saving…' : adding ? 'Add source' : 'Save'}
+    </button>
     <button type="button" disabled={busy} onclick={cancel}>Cancel</button>
   </div>
 </form>

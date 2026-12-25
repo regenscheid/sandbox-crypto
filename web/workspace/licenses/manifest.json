@@ -1,63 +1,63 @@
 {
   "packages": {
     "@milkdown/core": {
-      "version": "7.23.1",
+      "version": "7.25.0",
       "license": "MIT",
       "notices": {
         "LICENSE": "a9d856fd85b6598d7e894ce064a35921f2fb9bb4d903b905dd8d7b639e05422f"
       }
     },
     "@milkdown/ctx": {
-      "version": "7.23.1",
+      "version": "7.25.0",
       "license": "MIT",
       "notices": {
         "LICENSE": "a9d856fd85b6598d7e894ce064a35921f2fb9bb4d903b905dd8d7b639e05422f"
       }
     },
     "@milkdown/exception": {
-      "version": "7.23.1",
+      "version": "7.25.0",
       "license": "MIT",
       "notices": {
         "LICENSE": "a9d856fd85b6598d7e894ce064a35921f2fb9bb4d903b905dd8d7b639e05422f"
       }
     },
     "@milkdown/plugin-history": {
-      "version": "7.23.1",
+      "version": "7.25.0",
       "license": "MIT",
       "notices": {
         "LICENSE": "a9d856fd85b6598d7e894ce064a35921f2fb9bb4d903b905dd8d7b639e05422f"
       }
     },
     "@milkdown/preset-commonmark": {
-      "version": "7.23.1",
+      "version": "7.25.0",
       "license": "MIT",
       "notices": {
         "LICENSE": "a9d856fd85b6598d7e894ce064a35921f2fb9bb4d903b905dd8d7b639e05422f"
       }
     },
     "@milkdown/preset-gfm": {
-      "version": "7.23.1",
+      "version": "7.25.0",
       "license": "MIT",
       "notices": {
         "LICENSE": "a9d856fd85b6598d7e894ce064a35921f2fb9bb4d903b905dd8d7b639e05422f"
       }
     },
     "@milkdown/prose": {
-      "version": "7.23.1",
+      "version": "7.25.0",
       "license": "MIT",
       "notices": {
         "LICENSE": "a9d856fd85b6598d7e894ce064a35921f2fb9bb4d903b905dd8d7b639e05422f"
       }
     },
     "@milkdown/transformer": {
-      "version": "7.23.1",
+      "version": "7.25.0",
       "license": "MIT",
       "notices": {
         "LICENSE": "a9d856fd85b6598d7e894ce064a35921f2fb9bb4d903b905dd8d7b639e05422f"
       }
     },
     "@milkdown/utils": {
-      "version": "7.23.1",
+      "version": "7.25.0",
       "license": "MIT",
       "notices": {
         "LICENSE": "a9d856fd85b6598d7e894ce064a35921f2fb9bb4d903b905dd8d7b639e05422f"
@@ -72,13 +72,6 @@
     },
     "bail": {
       "version": "2.0.2",
-      "license": "MIT",
-      "notices": {
-        "license": "63cb98b3f6abfb3c3592c16f88253c1bdc834087bf52671e8ce5609e4eb693cf"
-      }
-    },
-    "ccount": {
-      "version": "2.0.1",
       "license": "MIT",
       "notices": {
         "license": "63cb98b3f6abfb3c3592c16f88253c1bdc834087bf52671e8ce5609e4eb693cf"
@@ -259,13 +252,6 @@
         "LICENSE": "cb992345949ccd6e8394b2cd6c465f7b897c864f845937dbf64e8997f389e164"
       }
     },
-    "escape-string-regexp": {
-      "version": "5.0.0",
-      "license": "MIT",
-      "notices": {
-        "license": "5c932d88256b4ab958f64a856fa48e8bd1f55bc1d96b8149c65689e0c61789d3"
-      }
-    },
     "extend": {
       "version": "3.0.2",
       "license": "MIT",
@@ -288,7 +274,7 @@
       }
     },
     "katex": {
-      "version": "0.18.9",
+      "version": "0.19.1",
       "license": "MIT",
       "notices": {
         "LICENSE": "766ccc1f306c885aa45542a9846bbd0a505b27a0374f146778171c2254ce18e3"
@@ -329,35 +315,7 @@
         "license": "c7bac77e21a64800a0dab2c72acac9764b8161ee257b20d74831dd7ee8c3151e"
       }
     },
-    "mdast-util-find-and-replace": {
-      "version": "3.0.5",
-      "license": "MIT",
-      "notices": {
-        "license": "dd1081884a92952802f4803110a6bb543acea9a814c786d58605b4c1219b5ebb"
-      }
-    },
     "mdast-util-from-markdown": {
-      "version": "2.1.0",
-      "license": "MIT",
-      "notices": {
-        "license": "dd1081884a92952802f4803110a6bb543acea9a814c786d58605b4c1219b5ebb"
-      }
-    },
-    "mdast-util-gfm": {
-      "version": "3.1.0",
-      "license": "MIT",
-      "notices": {
-        "license": "dd1081884a92952802f4803110a6bb543acea9a814c786d58605b4c1219b5ebb"
-      }
-    },
-    "mdast-util-gfm-autolink-literal": {
-      "version": "2.1.2",
-      "license": "MIT",
-      "notices": {
-        "license": "dd1081884a92952802f4803110a6bb543acea9a814c786d58605b4c1219b5ebb"
-      }
-    },
-    "mdast-util-gfm-footnote": {
       "version": "2.1.0",
       "license": "MIT",
       "notices": {
@@ -372,13 +330,6 @@
       }
     },
     "mdast-util-gfm-table": {
-      "version": "2.0.1",
-      "license": "MIT",
-      "notices": {
-        "license": "dd1081884a92952802f4803110a6bb543acea9a814c786d58605b4c1219b5ebb"
-      }
-    },
-    "mdast-util-gfm-task-list-item": {
       "version": "2.0.1",
       "license": "MIT",
       "notices": {
@@ -427,27 +378,6 @@
         "license": "dd1081884a92952802f4803110a6bb543acea9a814c786d58605b4c1219b5ebb"
       }
     },
-    "micromark-extension-gfm": {
-      "version": "3.0.0",
-      "license": "MIT",
-      "notices": {
-        "license": "536804b3adbff17dbbb9ed0d2bf9655b78f07640278581e37e3d7475282d5e61"
-      }
-    },
-    "micromark-extension-gfm-autolink-literal": {
-      "version": "2.1.0",
-      "license": "MIT",
-      "notices": {
-        "license": "536804b3adbff17dbbb9ed0d2bf9655b78f07640278581e37e3d7475282d5e61"
-      }
-    },
-    "micromark-extension-gfm-footnote": {
-      "version": "2.1.0",
-      "license": "MIT",
-      "notices": {
-        "license": "807a88522a850092aece49486207c17c313c4d5708ac276524840fe1caa0b0fa"
-      }
-    },
     "micromark-extension-gfm-strikethrough": {
       "version": "2.1.0",
       "license": "MIT",
@@ -460,13 +390,6 @@
       "license": "MIT",
       "notices": {
         "license": "dd1081884a92952802f4803110a6bb543acea9a814c786d58605b4c1219b5ebb"
-      }
-    },
-    "micromark-extension-gfm-task-list-item": {
-      "version": "2.1.0",
-      "license": "MIT",
-      "notices": {
-        "license": "536804b3adbff17dbbb9ed0d2bf9655b78f07640278581e37e3d7475282d5e61"
       }
     },
     "micromark-factory-destination": {
@@ -589,7 +512,7 @@
       }
     },
     "pdfjs-dist": {
-      "version": "6.4.299",
+      "version": "6.5.438",
       "license": "Apache-2.0",
       "notices": {
         "LICENSE": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594",
@@ -685,13 +608,6 @@
         "LICENSE-MIT.txt": "483acb265f182907d1caf6cff9c16c96f31325ed23792832cc5d8b12d5f88c8a"
       }
     },
-    "remark-gfm": {
-      "version": "4.0.1",
-      "license": "MIT",
-      "notices": {
-        "license": "dd1081884a92952802f4803110a6bb543acea9a814c786d58605b4c1219b5ebb"
-      }
-    },
     "remark-inline-links": {
       "version": "7.0.0",
       "license": "MIT",
@@ -721,11 +637,11 @@
       }
     },
     "rolldown": {
-      "version": "1.2.19",
+      "version": "1.4.0",
       "license": "MIT",
       "notices": {
         "LICENSE": "23ecfff35a5a2e80d92142f75228912c3b1abc4b5a8337a821ff4397e2f9f734",
-        "THIRD-PARTY-LICENSE": "a877291d800ed43692f3f9ae09d8e01cc6f7293ad39d43896059c188ffbb8b7c"
+        "THIRD-PARTY-LICENSE": "06ca95d152cebd84d9b67ca6db331a35918fc6a4958f7fb4c6f235a86f74f8e0"
       }
     },
     "rope-sequence": {
@@ -736,7 +652,7 @@
       }
     },
     "svelte": {
-      "version": "5.57.3",
+      "version": "5.58.0",
       "license": "MIT",
       "notices": {
         "LICENSE.md": "06257f4847b13a49a039efb17b944c141e71b12fd8d231b362d86919067d77a3"
@@ -799,7 +715,7 @@
       }
     },
     "vega": {
-      "version": "6.4.0",
+      "version": "6.4.2",
       "license": "BSD-3-Clause",
       "notices": {
         "LICENSE": "63727832aaf62004a2b249c933e327f3c90caf49e41a72f4bf436edf632cbda8"
@@ -813,14 +729,14 @@
       }
     },
     "vega-crossfilter": {
-      "version": "5.1.3",
+      "version": "5.1.4",
       "license": "BSD-3-Clause",
       "notices": {
         "LICENSE": "63727832aaf62004a2b249c933e327f3c90caf49e41a72f4bf436edf632cbda8"
       }
     },
     "vega-dataflow": {
-      "version": "6.1.3",
+      "version": "6.1.4",
       "license": "BSD-3-Clause",
       "notices": {
         "LICENSE": "63727832aaf62004a2b249c933e327f3c90caf49e41a72f4bf436edf632cbda8"
@@ -862,7 +778,7 @@
       }
     },
     "vega-functions": {
-      "version": "6.2.0",
+      "version": "6.2.2",
       "license": "BSD-3-Clause",
       "notices": {
         "LICENSE": "63727832aaf62004a2b249c933e327f3c90caf49e41a72f4bf436edf632cbda8"
@@ -890,7 +806,7 @@
       }
     },
     "vega-label": {
-      "version": "2.1.3",
+      "version": "2.1.4",
       "license": "BSD-3-Clause",
       "notices": {
         "LICENSE": "63727832aaf62004a2b249c933e327f3c90caf49e41a72f4bf436edf632cbda8"
@@ -925,7 +841,7 @@
       }
     },
     "vega-regression": {
-      "version": "2.1.3",
+      "version": "2.1.4",
       "license": "BSD-3-Clause",
       "notices": {
         "LICENSE": "63727832aaf62004a2b249c933e327f3c90caf49e41a72f4bf436edf632cbda8"
@@ -946,7 +862,7 @@
       }
     },
     "vega-scenegraph": {
-      "version": "5.3.0",
+      "version": "5.3.1",
       "license": "BSD-3-Clause",
       "notices": {
         "LICENSE": "63727832aaf62004a2b249c933e327f3c90caf49e41a72f4bf436edf632cbda8"
@@ -960,35 +876,35 @@
       }
     },
     "vega-statistics": {
-      "version": "2.0.0",
+      "version": "2.0.1",
       "license": "BSD-3-Clause",
       "notices": {
         "LICENSE": "63727832aaf62004a2b249c933e327f3c90caf49e41a72f4bf436edf632cbda8"
       }
     },
     "vega-time": {
-      "version": "3.3.0",
+      "version": "3.3.1",
       "license": "BSD-3-Clause",
       "notices": {
         "LICENSE": "63727832aaf62004a2b249c933e327f3c90caf49e41a72f4bf436edf632cbda8"
       }
     },
     "vega-transforms": {
-      "version": "5.2.2",
+      "version": "5.2.3",
       "license": "BSD-3-Clause",
       "notices": {
         "LICENSE": "63727832aaf62004a2b249c933e327f3c90caf49e41a72f4bf436edf632cbda8"
       }
     },
     "vega-util": {
-      "version": "2.1.3",
+      "version": "2.1.4",
       "license": "BSD-3-Clause",
       "notices": {
         "LICENSE": "63727832aaf62004a2b249c933e327f3c90caf49e41a72f4bf436edf632cbda8"
       }
     },
     "vega-view": {
-      "version": "6.2.0",
+      "version": "6.2.1",
       "license": "BSD-3-Clause",
       "notices": {
         "LICENSE": "63727832aaf62004a2b249c933e327f3c90caf49e41a72f4bf436edf632cbda8"
@@ -1030,10 +946,10 @@
       }
     },
     "vite": {
-      "version": "8.3.7",
+      "version": "8.4.2",
       "license": "MIT",
       "notices": {
-        "LICENSE.md": "a22152baa1aef74402443008e767e7c689a524c0909d19b0431d97f5ab066a13"
+        "LICENSE.md": "08e33b877348f46a921426e3defcc97d010e720a20e21ebf008ce5d655d1e7aa"
       }
     },
     "w3c-keyname": {
@@ -1112,7 +1028,7 @@
     "dist/fonts/KaTeX_Typewriter-Regular.ttf": "f01f3e87d9c6a61c0c081ceb577abd864eb00a612f7ac1620dd6915fad2ef5aa",
     "dist/fonts/KaTeX_Typewriter-Regular.woff": "e14fed02b1aba7ce9f5afd5844b5d0321b22351febc720e0de8b8723527609f7",
     "dist/fonts/KaTeX_Typewriter-Regular.woff2": "71d517d67827787cfabdf186914cc3358eda539e37931941f2b2fd4a21f68c0b",
-    "dist/katex.min.css": "b9ce0e8ce93f0c18c4986fe1f1c3c269d921b56a69e6c97f83a507916b38aab5"
+    "dist/katex.min.css": "00e0b094171b07f58422075f469b4feac2b2f7bce1aeec943c08da4d697f4dcf"
   },
   "ofl": {
     "source": "https://openfontlicense.org/documents/OFL.txt",
@@ -1137,7 +1053,7 @@
       "attribution": "// Many of the KaTeX SVG images have been adapted from glyphs in KaTeX fonts.\n// Copyright (c) 2009-2010, Design Science, Inc. (<www.mathjax.org>)\n// Copyright (c) 2014-2017 Khan Academy (<www.khanacademy.org>)\n// Licensed under the SIL Open Font License, Version 1.1.\n// See \\nhttp://scripts.sil.org/OFL"
     }
   },
-  "katexRuntimeSha256": "180dade94d7cbd593e59ded86d347f1482e1e17840ee528109283b1b888452af",
+  "katexRuntimeSha256": "5f0c3749f8b28ce1a63b68de34d3950bb4aa1a9e0130865e4b09ecc9a250c8b7",
   "mathLauncher": {
     "source": "server/check-math.mjs",
     "sha256": "b0f5b4463a396ba4968623c4a65f49cf4a1f0fd8edfe2615faa9e0f16f2baa89",
@@ -1156,7 +1072,7 @@
   },
   "svelteEmbedded": {
     "source": "src/internal/shared/utils.js",
-    "sha256": "799e9d1524b3c507bf3c381733340aa47377832604cdc56e4247156e5969fc37",
+    "sha256": "9e716c99592fa89561d9b403229c294f3f46048c928e8b3809f44ccd45bf8993",
     "license": "MIT",
     "attribution": "// Adapted from https://github.com/then/is-promise/blob/master/index.js\n// Distributed under MIT License https://github.com/then/is-promise/blob/master/LICENSE",
     "upstream": {
@@ -1166,7 +1082,7 @@
     }
   },
   "pdfjsAssets": {
-    "build/pdf.worker.min.mjs": "9536359f1b8367850d485731ca1d5e45c159a7b7a0912325e539937aa21ceb18",
+    "build/pdf.worker.min.mjs": "1e64c8240e54735ec5913b37acd5134747799cb8c6bb3777c70adbc01232d2aa",
     "cmaps/78-EUC-H.bcmap": "d92a261336dc18b8c03a46eb4d462382d33f4338fa195d303256b2031434c874",
     "cmaps/78-EUC-V.bcmap": "61670bebc4e4827b67230c054fd0d820d6e30c3584d02e386804e62bbedc032a",
     "cmaps/78-H.bcmap": "ece6415b853d61e1b2560165151407d35cf16e6556932b85a13ea75276b77402",
@@ -1345,10 +1261,10 @@
     "standard_fonts/FoxitSerifBoldItalic.pfb": "a406cac82583bf98175cb62c87ed5e95c45fbb34eece63a10b0a13e793cb2e10",
     "standard_fonts/FoxitSerifItalic.pfb": "610ae0687198045c4db5d1a6650fd5e92536631706382eb8b72e38df578d0ae9",
     "standard_fonts/FoxitSymbol.pfb": "47967d055530e7357088a08403115425643ec2cdfd6201ba8af0fbd7116c1539",
-    "wasm/jbig2_nowasm_fallback.js": "68686ced624a48c42f84cdaa482ec44b72b0de4dc84a0df903af1fb7b45b5d9a",
-    "wasm/openjpeg_nowasm_fallback.js": "9047b34b6bc142d85e4b0aa1b08b0b9baad4c6f8b7ac87641b9e8f90eb6fd23e"
+    "wasm/jbig2_nowasm_fallback.js": "70150223396487e1ccfef7eac61fc780074ad7fcc9e843b702a8a3bc23107494",
+    "wasm/openjpeg_nowasm_fallback.js": "2855f1590e7fd7abbbf204cd13a5c09d30c92fe2c9313fb72b64aa763fe8b4f3"
   },
   "pdfjsRuntime": {
-    "build/pdf.mjs": "dd13af821c9c3e1778653340d6539a1ba07bc56cba40073a4c727864cf0c232a"
+    "build/pdf.mjs": "cbabeebf4df66f3fe736f2fa2792d332e019a878b0aa88d5e2be17d439079de4"
   }
 }

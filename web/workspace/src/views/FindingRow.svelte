@@ -65,9 +65,9 @@
     <header>
       <span class="finding-chip status-unknown">Finding</span>
       <code>{visible(notice.finding)}</code>
-      <a class="finding-card-link" href={findingHref(projectId, sessionId, notice.finding)}
-        >Details</a
-      >
+      <a class="finding-card-link" href={findingHref(projectId, sessionId, notice.finding)}>
+        Details
+      </a>
     </header>
     <p class="muted">
       {failed ? `It could not be read: ${failed}` : 'Reading the finding…'}

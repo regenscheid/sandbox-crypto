@@ -14,8 +14,9 @@
   const view = $derived(standingView(projectId, standing));
 </script>
 
-{#if view}<span class="standing {view.label}" title={standingLine(view)}>{view.word}</span
-  >{/if}{#each tags as tag (tag)}
+{#if view}<span class="standing {view.label}" title={standingLine(view)}>
+    {view.word}
+  </span>{/if}{#each tags as tag (tag)}
   <span class="tag">{tag}</span>{/each}
 
 <style>

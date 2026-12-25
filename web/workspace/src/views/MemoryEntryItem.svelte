@@ -83,8 +83,9 @@
     · recorded {formatTime(entry.recorded_at)} · scope {entry.scope}
     {#if entry.anchors.length > 0}
       · anchors:
-      {#each entry.anchors as anchor, index (index)}<code>{visible(anchorText(anchor))}</code
-        >{' '}{/each}
+      {#each entry.anchors as anchor, index (index)}<code>
+          {visible(anchorText(anchor))}
+        </code>{' '}{/each}
     {/if}
   </p>
   {#if draft === null}
@@ -109,17 +110,17 @@
           your text is based on revision {base}. Its text now:
         </p>
         <ApprovalText text={entry.text} label="Its text now" />
-        <button type="button" onclick={() => (base = entry.revision)}
-          >Keep my text, over revision {entry.revision}</button
-        >
+        <button type="button" onclick={() => (base = entry.revision)}>
+          Keep my text, over revision {entry.revision}
+        </button>
       </div>
     {/if}
     <button type="button" disabled={busy || problem !== null} onclick={save}>Save</button>
     <button type="button" onclick={cancel}>Cancel</button>
   {/if}
-  <button type="button" onclick={() => (history = !history)}
-    >{history ? 'Hide the history' : 'History'}</button
-  >
+  <button type="button" onclick={() => (history = !history)}>
+    {history ? 'Hide the history' : 'History'}
+  </button>
   {#if history}<MemoryHistory {projectId} entry={entry.entry_id} />{/if}
 </li>
 

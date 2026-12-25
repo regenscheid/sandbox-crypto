@@ -90,21 +90,27 @@
     {#if rawNext !== null}<button
         type="button"
         disabled={rawLoading}
-        onclick={() => void loadChunks()}>{rawLoading ? 'Reading…' : 'Read next 1 MiB'}</button
-      >{/if}
+        onclick={() => void loadChunks()}
+      >
+        {rawLoading ? 'Reading…' : 'Read next 1 MiB'}
+      </button>{/if}
     {#if field === 'content'}<button
         type="button"
         disabled={rawLoading}
-        onclick={() => showField('tool_calls')}>Read stored tool calls</button
-      >{/if}
+        onclick={() => showField('tool_calls')}
+      >
+        Read stored tool calls
+      </button>{/if}
     {#if field === 'tool_calls'}<button
         type="button"
         disabled={rawLoading}
-        onclick={() => showField('content')}>Read content</button
-      >{/if}
-    {#if rawNext !== 0}<button type="button" disabled={rawLoading} onclick={() => showField(field)}
-        >Restart this field</button
-      >{/if}
+        onclick={() => showField('content')}
+      >
+        Read content
+      </button>{/if}
+    {#if rawNext !== 0}<button type="button" disabled={rawLoading} onclick={() => showField(field)}>
+        Restart this field
+      </button>{/if}
   {:else}<p class="muted">Reading the message…</p>{/if}
 {:else}
   <dl class="facts">
@@ -116,10 +122,13 @@
     </dd>
     <dt>Run</dt>
     <dd>
-      <a href={runHref(project, found.session, found.run)}>{visible(found.run)}</a
-      >{#if found.parent}, a delegated run of <a
-          href={runHref(project, found.session, found.parent)}>{visible(found.parent)}</a
-        >{/if}
+      <a href={runHref(project, found.session, found.run)}>
+        {visible(found.run)}
+      </a>{#if found.parent}, a delegated run of <a
+          href={runHref(project, found.session, found.parent)}
+        >
+          {visible(found.parent)}
+        </a>{/if}
     </dd>
     <dt>Position</dt>
     <dd>{found.position} in its session</dd>

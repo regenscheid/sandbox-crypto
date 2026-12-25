@@ -80,10 +80,9 @@
       <p>
         Checks {#if ENTRY_NAME.test(brief.entry.handle)}<a
             href={ledgerEntryHref(projectId, brief.entry.handle, brief.entry.revision ?? undefined)}
-            >{brief.entry.handle}{brief.entry.revision === null
-              ? ''
-              : ` r${brief.entry.revision}`}</a
-          >{:else}{visible(brief.entry.handle)}{/if}
+          >
+            {brief.entry.handle}{brief.entry.revision === null ? '' : ` r${brief.entry.revision}`}
+          </a>{:else}{visible(brief.entry.handle)}{/if}
       </p>
     {/if}
     {#if brief.context}<p class="label">Context from its parent</p>
@@ -106,9 +105,9 @@
   </p>
   {#if delegation.reviewed_at}<p class="muted review">
       {delegation.reviewed_by === 'platform' ? 'Closed by the platform' : 'Closed by its parent'}
-      {formatTime(delegation.reviewed_at)}{#if delegation.review_note}: <span class="said"
-          >{visible(delegation.review_note)}</span
-        >{/if}
+      {formatTime(delegation.reviewed_at)}{#if delegation.review_note}: <span class="said">
+          {visible(delegation.review_note)}
+        </span>{/if}
     </p>{/if}
   {#if delegation.ended !== null}
     {#if delegation.ended_at}<p class="muted">

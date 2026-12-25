@@ -53,11 +53,13 @@
       class="primary-button"
       disabled={sending.busy || blocked !== null}
       title={blocked ?? undefined}
-      onclick={() => void send('clear')}>Clear hold</button
+      onclick={() => void send('clear')}
     >
-    <button type="button" disabled={sending.busy} onclick={() => void send('stop')}
-      >Stop session</button
-    >
+      Clear hold
+    </button>
+    <button type="button" disabled={sending.busy} onclick={() => void send('stop')}>
+      Stop session
+    </button>
   </div>
   {#if blocked}<p class="admin-only">{blocked} You can stop the session.</p>{/if}
   {#if sending.error}<ErrorMessage error={sending.error} />{/if}

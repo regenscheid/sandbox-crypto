@@ -70,15 +70,15 @@
     {:else}
       <ApprovalText text={held.note} label="The link's reason" />
     {/if}
-    <label class="reason"
-      >Your reason for dropping it
+    <label class="reason">
+      Your reason for dropping it
       <textarea bind:value={reason} maxlength={MAX_REASON} rows="3" disabled={saving.busy}
-      ></textarea></label
-    >
+      ></textarea>
+    </label>
     <p>
-      <button type="button" disabled={saving.busy} onclick={drop}
-        >Drop the link at r{entry.revision}</button
-      >
+      <button type="button" disabled={saving.busy} onclick={drop}>
+        Drop the link at r{entry.revision}
+      </button>
       <button type="button" disabled={saving.busy} onclick={oncancel}>Cancel</button>
     </p>
     {#if problem}<p class="problem" role="alert">{problem}</p>{/if}

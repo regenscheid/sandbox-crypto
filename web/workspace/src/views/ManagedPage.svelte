@@ -149,10 +149,12 @@
         <p class="notice" role="note">
           This workspace has no admin group, so only the operator's own login (the login link)
           changes these here{loginLink ? '' : ', and you see them read-only'}: without one every
-          user signed in through Authentik would be an admin. The operator names one (<code
-            >[ingress.forward_auth] admin_group</code
-          >), or makes a change with the CLI. Credentials are not set, nor OAuth servers connected,
-          through the app without one: the operator uses <code>managed credential set</code> and
+          user signed in through Authentik would be an admin. The operator names one (<code>
+            [ingress.forward_auth] admin_group
+          </code>), or makes a change with the CLI. Credentials are not set, nor OAuth servers
+          connected, through the app without one: the operator uses
+          <code>managed credential set</code>
+          and
           <code>managed connect</code>.
         </p>
       {:else if blocked}
@@ -176,14 +178,16 @@
       <p class="managed-summary" aria-label="Summary">
         {#each counts as item, at (item.key)}<a
             href={`#${item.anchor}`}
-            onclick={(event) => jump(event, item.anchor)}>{countText(item)}</a
-          >{at < counts.length - 1 ? ' · ' : ''}{:else}<span class="muted"
-            >{overview.servers.length || overview.sources.length
+            onclick={(event) => jump(event, item.anchor)}
+          >
+            {countText(item)}
+          </a>{at < counts.length - 1 ? ' · ' : ''}{:else}<span class="muted">
+            {overview.servers.length || overview.sources.length
               ? unknown
                 ? ''
                 : 'Nothing waits.'
-              : 'No servers or sources yet.'}</span
-          >{/each}
+              : 'No servers or sources yet.'}
+          </span>{/each}
         {#if unknown}<span class="muted"> · What servers wait for is not known here.</span>{/if}
       </p>
 
@@ -275,9 +279,9 @@
         {#each pending as item (`${item.anchor}:${item.project}`)}
           <article class="approval">
             <h3>
-              <a href={`#${item.anchor}`} onclick={(event) => jump(event, item.anchor)}
-                >{visible(item.title)}</a
-              >
+              <a href={`#${item.anchor}`} onclick={(event) => jump(event, item.anchor)}>
+                {visible(item.title)}
+              </a>
               <span class="pill {item.words.tone}">{item.words.label}</span>
             </h3>
             <p class="muted">{item.words.detail}</p>

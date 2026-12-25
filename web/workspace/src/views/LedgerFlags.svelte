@@ -75,9 +75,9 @@
         </label>
         {#if source.href}<a href={source.href}>{source.text}</a>{:else}{source.text}{/if}
         <span class="muted">({flagDetails(flag)}; {flag.flag_id})</span>
-        <button type="button" disabled={saving.busy} onclick={() => clear([flag.flag_id])}
-          >Clear this flag</button
-        >
+        <button type="button" disabled={saving.busy} onclick={() => clear([flag.flag_id])}>
+          Clear this flag
+        </button>
       </li>
     {/each}
   </ul>
@@ -87,29 +87,32 @@
       the flags you read, so clear these, and the next ones are listed after them.
     </p>
   {/if}
-  <label class="reason"
-    >Reason for clearing (required)
-    <textarea bind:value={reason} maxlength={MAX_REASON} rows="3" disabled={saving.busy}
-    ></textarea></label
-  >
+  <label class="reason">
+    Reason for clearing (required)
+    <textarea bind:value={reason} maxlength={MAX_REASON} rows="3" disabled={saving.busy}></textarea>
+  </label>
   <p>
     <button
       type="button"
       disabled={saving.busy}
       onclick={() => (selected = Object.fromEntries(entry.flags.map((f) => [f.flag_id, true])))}
-      >Select the {entry.flags.length} listed</button
     >
+      Select the {entry.flags.length} listed
+    </button>
     <button
       type="button"
       disabled={saving.busy || chosen.length === 0}
-      onclick={() => clear(chosen)}>Clear the {chosen.length} selected</button
+      onclick={() => clear(chosen)}
     >
+      Clear the {chosen.length} selected
+    </button>
     <button
       type="button"
       disabled={saving.busy || !allListed}
       onclick={() => clear(entry.flags.map((flag) => flag.flag_id))}
-      >Clear all {entry.open_flags} open flags</button
     >
+      Clear all {entry.open_flags} open flags
+    </button>
   </p>
   {#if problem}<p class="problem" role="alert">{problem}</p>{/if}
   {#if saving.error}<ErrorMessage error={saving.error} />{/if}

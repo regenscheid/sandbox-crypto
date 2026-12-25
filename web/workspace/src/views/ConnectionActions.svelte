@@ -251,8 +251,10 @@
     class="primary-button"
     disabled={busy || block !== null}
     title={block}
-    onclick={() => void signIn()}>{busy ? 'Working…' : 'Continue to sign in'}</button
+    onclick={() => void signIn()}
   >
+    {busy ? 'Working…' : 'Continue to sign in'}
+  </button>
 {/if}
 <Popover label={verb} bind:open keep={offered.length > 0} disabled={block !== null} title={block}>
   <h4>{verb} {visible(server.name)}</h4>
@@ -284,14 +286,14 @@
     <fieldset class="connection-scopes">
       <legend>Scopes a call was refused for, asked only if you tick them</legend>
       {#each offered as scope (scope)}
-        <label class="tick"
-          ><input
+        <label class="tick">
+          <input
             type="checkbox"
             checked={ticked.includes(scope)}
             disabled={busy || (!ticked.includes(scope) && ticked.length >= room)}
             onchange={(event) => tick(scope, event.currentTarget.checked)}
-          /><code>{visible(scope)}</code></label
-        >
+          /><code>{visible(scope)}</code>
+        </label>
       {/each}
       {#if ticked.length >= room}<p class="muted">
           An attempt asks at most 32 scopes, the record's own among them.
@@ -313,9 +315,9 @@
     </p>{/if}
   {#if failure}<ErrorMessage error={failure} />{/if}
   <div class="buttons">
-    <button type="button" class="primary-button" disabled={busy} onclick={() => void begin()}
-      >{busy ? 'Working…' : `${verb} it`}</button
-    >
+    <button type="button" class="primary-button" disabled={busy} onclick={() => void begin()}>
+      {busy ? 'Working…' : `${verb} it`}
+    </button>
     <button type="button" disabled={busy} onclick={() => (open = false)}>Cancel</button>
   </div>
 </Popover>

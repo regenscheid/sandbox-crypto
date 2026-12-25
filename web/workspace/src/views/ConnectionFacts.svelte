@@ -40,11 +40,11 @@
     <dt>Signs in at</dt>
     <dd>
       <code>{visible(registration.issuer)}</code>
-      <span class="muted"
-        >· client <code>{visible(registration.client_id)}</code>{registration.revocation_endpoint
+      <span class="muted">
+        · client <code>{visible(registration.client_id)}</code>{registration.revocation_endpoint
           ? ''
-          : ' · names no revocation endpoint, so a disconnect cannot revoke its grant'}</span
-      >
+          : ' · names no revocation endpoint, so a disconnect cannot revoke its grant'}
+      </span>
     </dd>
   {/if}
   {#if live || held.wanted.length}
@@ -53,11 +53,9 @@
       {#if live}Granted: {held.scopes.length
           ? held.scopes.map(visible).join(' ')
           : 'none named'}{/if}
-      {#if held.wanted.length}<span class="warn-text"
-          >{live ? ' · ' : ''}Refused to a call, not granted: {held.wanted
-            .map(visible)
-            .join(' ')}</span
-        >{/if}
+      {#if held.wanted.length}<span class="warn-text">
+          {live ? ' · ' : ''}Refused to a call, not granted: {held.wanted.map(visible).join(' ')}
+        </span>{/if}
     </dd>
   {/if}
   {#if tokenLine(found)}
@@ -71,13 +69,13 @@
   {#if held.revocation || held.revoking}
     <dt>Revocation</dt>
     <dd>
-      {#if held.revocation}<span class:warn-text={notRevoked(held.revocation)}
-          >{visible(held.revocation)}</span
-        >{/if}
-      {#if held.revoking}<span class="muted"
-          >{held.revocation ? ' · ' : ''}revoking {held.revoking}
-          {held.revoking === 1 ? 'old grant' : 'old grants'}</span
-        >{/if}
+      {#if held.revocation}<span class:warn-text={notRevoked(held.revocation)}>
+          {visible(held.revocation)}
+        </span>{/if}
+      {#if held.revoking}<span class="muted">
+          {held.revocation ? ' · ' : ''}revoking {held.revoking}
+          {held.revoking === 1 ? 'old grant' : 'old grants'}
+        </span>{/if}
     </dd>
   {/if}
 {/if}

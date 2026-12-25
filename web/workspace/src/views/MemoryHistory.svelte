@@ -25,9 +25,9 @@
   {#each versions.items as version (version.version)}
     <li>
       <p>
-        {versionText(version)}, {formatTime(version.at)}{#if version.reason}; the reason given: <bdi
-            >{visible(version.reason)}</bdi
-          >{/if}
+        {versionText(version)}, {formatTime(version.at)}{#if version.reason}; the reason given: <bdi>
+            {visible(version.reason)}
+          </bdi>{/if}
       </p>
       {#if version.change !== 'moved' && version.text !== null}
         <p class="muted">
@@ -36,9 +36,9 @@
             version.proposal !== null,
           )}{#if version.anchors.length > 0}
             · anchors:
-            {#each version.anchors as anchor, index (index)}<code
-                >{visible(anchorText(anchor))}</code
-              >{' '}{/each}{/if}
+            {#each version.anchors as anchor, index (index)}<code>
+                {visible(anchorText(anchor))}
+              </code>{' '}{/each}{/if}
         </p>
       {/if}
       {#if version.text !== null && version.change !== 'moved'}<ApprovalText
@@ -51,9 +51,9 @@
 {#if versions.loading}<p class="muted">Loading…</p>{/if}
 {#if versions.error}<ErrorMessage error={versions.error} />{/if}
 {#if versions.next !== null}
-  <button type="button" disabled={versions.loading} onclick={() => list.more()}
-    >Earlier versions</button
-  >
+  <button type="button" disabled={versions.loading} onclick={() => list.more()}>
+    Earlier versions
+  </button>
 {/if}
 
 <style>

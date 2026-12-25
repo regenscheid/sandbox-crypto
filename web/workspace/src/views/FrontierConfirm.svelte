@@ -77,15 +77,14 @@
       </p>
     {/if}
     <LedgerCheckText {entry} />
-    <label class="reason"
-      >A note (optional): what you checked, and how
-      <textarea bind:value={note} maxlength={MAX_NOTE} rows="3" disabled={saving.busy}
-      ></textarea></label
-    >
+    <label class="reason">
+      A note (optional): what you checked, and how
+      <textarea bind:value={note} maxlength={MAX_NOTE} rows="3" disabled={saving.busy}></textarea>
+    </label>
     <p>
-      <button type="button" disabled={saving.busy || conflict} onclick={confirm}
-        >Record my check of r{entry.revision}</button
-      >
+      <button type="button" disabled={saving.busy || conflict} onclick={confirm}>
+        Record my check of r{entry.revision}
+      </button>
       <button type="button" disabled={saving.busy} onclick={oncancel}>Cancel</button>
     </p>
     {#if problem}<p class="problem" role="alert">{problem}</p>{/if}

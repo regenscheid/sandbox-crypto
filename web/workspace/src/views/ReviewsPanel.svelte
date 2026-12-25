@@ -51,8 +51,10 @@
   </p>
   <button disabled={busy} onclick={refreshAll}>Refresh reviews</button><button
     disabled={busy}
-    onclick={() => browser.request()}>Request review at next live safe point</button
+    onclick={() => browser.request()}
   >
+    Request review at next live safe point
+  </button>
   {#if panel.notice}<p role="status">{panel.notice}</p>{/if}
   {#if panel.requestError}<ErrorMessage error={panel.requestError} />{/if}
   <ReviewList {panel} {browser} {busy} {projectId} {sessionId} {runName} />

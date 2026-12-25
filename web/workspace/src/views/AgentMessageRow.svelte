@@ -79,21 +79,25 @@
       <details class="agent-message" class:undelivered={line.undelivered}>
         <summary>
           <Icon name="chevron" size={14} class="chevron" />
-          <span class="agent-message-who"
-            ><span class="agent-message-from">{line.from}</span> →
-            <span class="agent-message-to">{line.to}</span></span
-          >
+          <span class="agent-message-who">
+            <span class="agent-message-from">{line.from}</span> →
+            <span class="agent-message-to">{line.to}</span>
+          </span>
           {#if line.preview}<span
               class="agent-message-preview"
-              aria-label={`${line.from} says: ${line.preview}`}>{line.preview}</span
-            >{:else if row.direction === 'received' && row.message && failed[row.message]}<span
-              class="agent-message-preview muted">its text could not be read</span
-            >{:else if row.direction === 'received'}<span class="agent-message-preview muted"
-              >reading its text…</span
-            >{/if}
-          <span class="agent-message-state" class:failed={row.failed || line.undelivered}
-            >{line.state}{#if clock(at)}&nbsp;· {clock(at)}{/if}</span
-          >
+              aria-label={`${line.from} says: ${line.preview}`}
+            >
+              {line.preview}
+            </span>{:else if row.direction === 'received' && row.message && failed[row.message]}<span
+              class="agent-message-preview muted"
+            >
+              its text could not be read
+            </span>{:else if row.direction === 'received'}<span class="agent-message-preview muted">
+              reading its text…
+            </span>{/if}
+          <span class="agent-message-state" class:failed={row.failed || line.undelivered}>
+            {line.state}{#if clock(at)}&nbsp;· {clock(at)}{/if}
+          </span>
         </summary>
         <div class="agent-message-body">
           <p class="agent-message-label">

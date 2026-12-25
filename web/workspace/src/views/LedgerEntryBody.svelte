@@ -52,12 +52,14 @@
   <dt>Revision</dt>
   <dd>
     {entry.revision} of {entry.head}
-    {#if entry.revision > 1}<a href={ledgerEntryHref(projectId, entry.handle, entry.revision - 1)}
-        >earlier</a
-      >{/if}
+    {#if entry.revision > 1}<a href={ledgerEntryHref(projectId, entry.handle, entry.revision - 1)}>
+        earlier
+      </a>{/if}
     {#if entry.revision < entry.head}<a
-        href={ledgerEntryHref(projectId, entry.handle, entry.revision + 1)}>later</a
+        href={ledgerEntryHref(projectId, entry.handle, entry.revision + 1)}
       >
+        later
+      </a>
       <a href={ledgerEntryHref(projectId, entry.handle)}>current</a>{/if}
   </dd>
   <dt>Written</dt>

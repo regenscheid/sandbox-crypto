@@ -167,8 +167,10 @@
         class="icon-button"
         aria-label="Hide comments"
         title="Hide comments"
-        onclick={collapse}>»</button
-      >{/if}
+        onclick={collapse}
+      >
+        »
+      </button>{/if}
   </div>
   {#if error}<ErrorMessage {error} />{/if}
   <!-- The sessions a comment may be addressed to; failing to read them hides nothing else. -->
@@ -182,8 +184,10 @@
         onclick={() => {
           composeAt = null;
           composing = true;
-        }}>Comment on a block</button
+        }}
       >
+        Comment on a block
+      </button>
     </p>
   {/if}
   {#snippet composer()}
@@ -204,33 +208,32 @@
         {#if draft.kind === 'range' && draft.quote}<blockquote class="anchor-quote">
             {draft.quote}
           </blockquote>{/if}
-        <label
-          >Comment Markdown <textarea
+        <label>
+          Comment Markdown <textarea
             aria-label="Comment Markdown"
             bind:this={commentField}
             bind:value={draft.body}
             rows="5"
-            maxlength="8192"></textarea></label
-        >
+            maxlength="8192"></textarea>
+        </label>
         <HiddenBanner text={draft.body} />
-        <label
-          >Send work request to <select aria-label="Send work request to" bind:value={draft.session}
-            ><option value="">No work request</option
-            >{#each sessions as item (item.session_id)}<option value={item.session_id}
-                >{item.session_id}{item.closed_at
-                  ? ' (closed: waits for its next run)'
-                  : ''}</option
-              >{/each}</select
-          ></label
-        >
+        <label>
+          Send work request to <select aria-label="Send work request to" bind:value={draft.session}>
+            <option value="">
+              No work request
+            </option>{#each sessions as item (item.session_id)}<option value={item.session_id}>
+                {item.session_id}{item.closed_at ? ' (closed: waits for its next run)' : ''}
+              </option>{/each}
+          </select>
+        </label>
         <p class="muted">
           {draft.session
             ? 'The main agent receives this request during a run, or starts a run if the session is open and idle.'
             : 'This comment stays in the document without sending a work request.'}
         </p>
-        <button disabled={!draft.body.trim()} onclick={() => create(anchored)}
-          >{draft.session ? 'Post and send request' : 'Post comment'}</button
-        >
+        <button disabled={!draft.body.trim()} onclick={() => create(anchored)}>
+          {draft.session ? 'Post and send request' : 'Post comment'}
+        </button>
         <button onclick={discard}>Discard draft</button>
         <details class="anchor-options">
           <summary>Change anchor</summary>
@@ -239,38 +242,45 @@
               onclick={() => {
                 draft = anchorOnShown(draft, found);
                 anchorNote = '';
-              }}>Use displayed revision for the anchor</button
-            >{/if}
-          <label
-            >Anchor block <select
+              }}
+            >
+              Use displayed revision for the anchor
+            </button>{/if}
+          <label>
+            Anchor block <select
               bind:value={draft.block}
               onchange={() => {
                 draft.math = '';
                 draft.quote = '';
                 anchorNote = '';
               }}
-              >{#each anchored.blocks as item (item.id)}<option value={item.id}
-                  >{item.id} · {item.kind}</option
-                >{/each}</select
-            ></label
-          >
-          <label
-            >Anchor kind <select bind:value={draft.kind} onchange={() => (anchorNote = '')}
-              ><option value="block">Whole block</option><option value="math">Formula</option
-              ><option value="range">Quoted text range</option></select
-            ></label
-          >
-          {#if draft.kind === 'math'}<label
-              >Formula <select bind:value={draft.math}
-                ><option value="">Choose formula</option
-                >{#each selected?.math ?? [] as span (span.id)}<option value={span.id}
-                    >{span.id} · {(span.tex ?? '').slice(0, 100)}</option
-                  >{/each}</select
-              ></label
-            >{/if}
-          {#if draft.kind === 'range'}<label
-              >Exact quoted text <input bind:value={draft.quote} maxlength="4096" /></label
-            >{/if}
+            >
+              {#each anchored.blocks as item (item.id)}<option value={item.id}>
+                  {item.id} · {item.kind}
+                </option>{/each}
+            </select>
+          </label>
+          <label>
+            Anchor kind <select bind:value={draft.kind} onchange={() => (anchorNote = '')}>
+              <option value="block">Whole block</option><option value="math">Formula</option><option
+                value="range"
+              >
+                Quoted text range
+              </option>
+            </select>
+          </label>
+          {#if draft.kind === 'math'}<label>
+              Formula <select bind:value={draft.math}>
+                <option value="">
+                  Choose formula
+                </option>{#each selected?.math ?? [] as span (span.id)}<option value={span.id}>
+                    {span.id} · {(span.tex ?? '').slice(0, 100)}
+                  </option>{/each}
+              </select>
+            </label>{/if}
+          {#if draft.kind === 'range'}<label>
+              Exact quoted text <input bind:value={draft.quote} maxlength="4096" />
+            </label>{/if}
           <details>
             <summary>Selected block source</summary>
             <pre>{visible(selected?.source ?? '')}</pre>
@@ -304,9 +314,9 @@
   {/if}
   <div class="thread-heading">
     <span class="muted">{threads.items.length ? 'Threads on this revision' : ''}</span>
-    <button class="link-button" disabled={threads.loading || posting.busy} onclick={refresh}
-      >Refresh</button
-    >
+    <button class="link-button" disabled={threads.loading || posting.busy} onclick={refresh}>
+      Refresh
+    </button>
   </div>
   {#if threads.items.length === 0 && !threads.loading}<p class="muted">
       No comments on this revision.
@@ -323,9 +333,9 @@
       show={show ? () => show(thread) : null}
     />
   {/each}
-  {#if threads.next}<button disabled={threads.loading} onclick={() => list.more()}
-      >Load more threads</button
-    >{/if}
+  {#if threads.next}<button disabled={threads.loading} onclick={() => list.more()}>
+      Load more threads
+    </button>{/if}
   <details class="delivery-help">
     <summary>How work requests are delivered</summary>
     <p>

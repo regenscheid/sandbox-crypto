@@ -105,8 +105,10 @@
   onclick={(event) => {
     event.preventDefault();
     document.getElementById('workspace-content')?.focus();
-  }}>Skip to content</a
+  }}
 >
+  Skip to content
+</a>
 <div
   class="workspace-shell"
   class:nav-open={navigationOpen && !loggedOut}
@@ -132,8 +134,10 @@
           class="drawer-close"
           onclick={() => {
             navigationOpen = false;
-          }}>Close navigation ×</button
-        >{/if}
+          }}
+        >
+          Close navigation ×
+        </button>{/if}
       <WorkspaceSidebar
         {route}
         close={closeDrawer}
@@ -162,8 +166,10 @@
         aria-controls="workspace-navigation"
         onclick={() => {
           navigationOpen = true;
-        }}><Icon name="sidebar" /></button
-      >{/if}
+        }}
+      >
+        <Icon name="sidebar" />
+      </button>{/if}
     <main
       id="workspace-content"
       class:session-main={inSession}

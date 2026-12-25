@@ -93,11 +93,11 @@
       </p>{/if}
     {#if result}
       <p>
-        <strong
-          >{delegation.kind === 'check' && result.verdict
+        <strong>
+          {delegation.kind === 'check' && result.verdict
             ? `Verdict: ${result.verdict}; status ${statusText(delegation)}`
-            : `Status: ${statusText(delegation)}`}</strong
-        >
+            : `Status: ${statusText(delegation)}`}
+        </strong>
       </p>
       {#if result.obstacle}<p class="said">Obstacle: {result.obstacle}</p>{/if}
       {#if longer}
@@ -137,9 +137,15 @@
   <p class="outcome-links">
     {#if files}<a href={files}>Its files</a>{/if}
     {#if run}<a href={runHref(projectId, sessionId, run.name)}>Transcript</a>{/if}
-    {#if showAgent}<button type="button" class="link-button" onclick={() => showAgent(delegationId)}
-        >Its delegation card</button
-      >{:else}<a href={agentHref(projectId, sessionId, delegationId)}>Its delegation card</a>{/if}
+    {#if showAgent}<button
+        type="button"
+        class="link-button"
+        onclick={() => showAgent(delegationId)}
+      >
+        Its delegation card
+      </button>{:else}<a href={agentHref(projectId, sessionId, delegationId)}>
+        Its delegation card
+      </a>{/if}
   </p>
 </section>
 

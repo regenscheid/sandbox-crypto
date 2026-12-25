@@ -62,8 +62,8 @@
           class="muted"
         >
           · {question.state === 'answered' ? 'answered' : 'closed'}
-          {clock(question.closed_at)}</span
-        >{/if}
+          {clock(question.closed_at)}
+        </span>{/if}
     </h3>
     <p class="asked">{visible(question.text)}</p>
   {/if}
@@ -89,8 +89,9 @@
                 type="button"
                 disabled={sending.busy}
                 onclick={() => send({ kind: 'picked', picked: [option.label] })}
-                >{visible(option.label)}</button
               >
+                {visible(option.label)}
+              </button>
             {/if}
             {#if option.recommended}<strong>(recommended)</strong>{/if}
             {#if option.detail}<span class="muted">{visible(option.detail)}</span>{/if}
@@ -102,16 +103,17 @@
           type="button"
           disabled={sending.busy || picked.length === 0}
           onclick={() => send({ kind: 'picked', picked })}
-          >Answer with the {picked.length} chosen</button
         >
+          Answer with the {picked.length} chosen
+        </button>
       {/if}
     {/if}
-    <button type="button" disabled={sending.busy} onclick={() => send({ kind: 'decide' })}
-      >Let the agent decide</button
-    >
-    <button type="button" disabled={sending.busy} onclick={() => send({ kind: 'cancel' })}
-      >Cancel the question</button
-    >
+    <button type="button" disabled={sending.busy} onclick={() => send({ kind: 'decide' })}>
+      Let the agent decide
+    </button>
+    <button type="button" disabled={sending.busy} onclick={() => send({ kind: 'cancel' })}>
+      Cancel the question
+    </button>
     {#if byMessage}
       <p class="muted">Or answer in your own words: write it in the message box.</p>
     {/if}

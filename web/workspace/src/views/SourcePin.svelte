@@ -104,23 +104,26 @@
   title={blocked ?? (sources.length ? null : 'No managed source has a fetched revision yet')}
 >
   <h4>Pin a fetched revision in {visible(projectId)}</h4>
-  <label
-    >Source <select bind:value={chosen}
-      ><option value="" disabled>Choose a source</option>{#each sources as item (item.name)}<option
-          value={item.name}>{visible(item.name)}</option
-        >{/each}</select
-    ></label
-  >
+  <label>
+    Source <select bind:value={chosen}>
+      <option value="" disabled>Choose a source</option>{#each sources as item (item.name)}<option
+          value={item.name}
+        >
+          {visible(item.name)}
+        </option>{/each}
+    </select>
+  </label>
   {#if source}
-    <label
-      >Revision <select
+    <label>
+      Revision <select
         value={picked?.import_id ?? ''}
         onchange={(event) => (revision = Number(event.currentTarget.value))}
-        >{#each source.revisions as item (item.import_id)}<option value={item.import_id}
-            >{revisionLine(item)}</option
-          >{/each}</select
-      ></label
-    >
+      >
+        {#each source.revisions as item (item.import_id)}<option value={item.import_id}>
+            {revisionLine(item)}
+          </option>{/each}
+      </select>
+    </label>
     {#if picked}<p class="muted">{licenseLine(picked.license)}</p>
       {#if picked.other_origin}<p class="problem">
           This revision was fetched from another origin than the source's now, {visible(
@@ -128,9 +131,9 @@
           )}.
         </p>{/if}{/if}
     {#if current}<p class="muted">
-        Pinned now at <code
-          >{(current.pinned.commit ?? current.pinned.archive_sha256 ?? '').slice(0, 12)}</code
-        >, revision {current.revision}.
+        Pinned now at <code>
+          {(current.pinned.commit ?? current.pinned.archive_sha256 ?? '').slice(0, 12)}
+        </code>, revision {current.revision}.
       </p>{/if}
     {#if preview}
       <p>
@@ -160,8 +163,10 @@
       type="button"
       class="primary-button"
       disabled={busy || picked === null || fileOwned !== null}
-      onclick={() => void pin()}>{busy ? 'Pinning…' : 'Pin'}</button
+      onclick={() => void pin()}
     >
+      {busy ? 'Pinning…' : 'Pin'}
+    </button>
     <button type="button" disabled={busy} onclick={() => (open = false)}>Close</button>
   </div>
 </Popover>

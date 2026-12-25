@@ -4,8 +4,8 @@
   let { size = 26 }: { size?: number } = $props();
 </script>
 
-<svg class="brand-mark" width={size} height={size} viewBox="0 0 64 64" aria-hidden="true"
-  ><path d="M6 17 22 12v35L6 52Z" fill="#173448" /><path
+<svg class="brand-mark" width={size} height={size} viewBox="0 0 64 64" aria-hidden="true">
+  <path d="M6 17 22 12v35L6 52Z" fill="#173448" /><path
     d="m25 12 14 5v35l-14-5Z"
     fill="#2E6FA7"
   /><path d="m42 17 16-5v35l-16 5Z" fill="#173448" /><path
@@ -20,5 +20,5 @@
     cy="31"
     r="2.5"
     fill="#FFFFFF"
-  /><circle cx="49" cy="24" r="4" fill="#D4A056" /></svg
->
+  /><circle cx="49" cy="24" r="4" fill="#D4A056" />
+</svg>

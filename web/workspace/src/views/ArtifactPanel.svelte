@@ -92,9 +92,9 @@
   </p>
   {#if resolving}<ErrorMessage error={resolving} />{/if}
   {#if resolving || missing}
-    <button type="button" class="link-button" onclick={() => choose(null)}
-      >The session's artifacts</button
-    >{/if}
+    <button type="button" class="link-button" onclick={() => choose(null)}>
+      The session's artifacts
+    </button>{/if}
 {:else}
   <!-- The session's files, as the Artifacts page shows them, narrower: one view of them. -->
   <ArtifactsPage

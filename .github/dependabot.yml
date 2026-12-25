@@ -32,6 +32,13 @@ updates:
       day: monday
     open-pull-requests-limit: 5
     versioning-strategy: increase
+    ignore:
+      # TypeScript 7 ships no JavaScript API, which svelte-check needs to check the Svelte
+      # files. From 4.8 on it can check them with TypeScript 7.1, through one more package
+      # that tsconfig.json names (`@sveltejs/ts-content-mapper`), but calls that support
+      # experimental. Drop this entry when it no longer does, and move to 7 then.
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
     groups:
       npm-minor-and-patch:
         update-types: ["minor", "patch"]

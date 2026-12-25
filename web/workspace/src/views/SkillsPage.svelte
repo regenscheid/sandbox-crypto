@@ -241,65 +241,74 @@
       role="tab"
       aria-selected={view === 'catalog'}
       class:active={view === 'catalog'}
-      onclick={() => (view = 'catalog')}>Catalog <span>{shown.effective.length}</span></button
+      onclick={() => (view = 'catalog')}
     >
+      Catalog <span>{shown.effective.length}</span>
+    </button>
     <button
       type="button"
       role="tab"
       aria-selected={view === 'sources'}
       class:active={view === 'sources'}
-      onclick={() => (view = 'sources')}>Pinned sources <span>{shown.pins.length}</span></button
+      onclick={() => (view = 'sources')}
     >
+      Pinned sources <span>{shown.pins.length}</span>
+    </button>
     <button
       type="button"
       role="tab"
       aria-selected={view === 'loading'}
       class:active={view === 'loading'}
       onclick={() => (view = 'loading')}
-      >Loading rules {#if dirty}<span class="pending">{changed.length} pending</span>{/if}</button
     >
+      Loading rules {#if dirty}<span class="pending">{changed.length} pending</span>{/if}
+    </button>
   </div>
 
   {#if view === 'catalog' || view === 'loading'}
     <div class="filterbar" aria-label="Filter skills">
-      <label
-        >Search <input type="search" bind:value={query} placeholder="Name, purpose, or ID" /></label
-      >
-      <label
-        >Source <select bind:value={source}
-          ><option value="all">All sources</option>{#each sources as name}<option value={name}
-              >{visible(name)}</option
-            >{/each}</select
-        ></label
-      >
-      <label
-        >Topic <select bind:value={topic}
-          ><option value="all">All topics</option>{#each topics as name}<option value={name}
-              >{visible(name)}</option
-            >{/each}</select
-        ></label
-      >
-      <label
-        >Loading <select bind:value={loading}
-          ><option value="all">All choices</option><option value="available">On request</option
-          ><option value="always">Always loaded</option><option value="excluded">Off</option
-          ></select
-        ></label
-      >
+      <label>
+        Search <input type="search" bind:value={query} placeholder="Name, purpose, or ID" />
+      </label>
+      <label>
+        Source <select bind:value={source}>
+          <option value="all">All sources</option>{#each sources as name}<option value={name}>
+              {visible(name)}
+            </option>{/each}
+        </select>
+      </label>
+      <label>
+        Topic <select bind:value={topic}>
+          <option value="all">All topics</option>{#each topics as name}<option value={name}>
+              {visible(name)}
+            </option>{/each}
+        </select>
+      </label>
+      <label>
+        Loading <select bind:value={loading}>
+          <option value="all">All choices</option><option value="available">
+            On request
+          </option><option value="always">Always loaded</option><option value="excluded">
+            Off
+          </option>
+        </select>
+      </label>
     </div>
   {/if}
 
   {#if view === 'catalog'}
     {#if dirty && shown}<div class="save-bar" role="status">
-        <span
-          >{changed.length}
-          {changed.length === 1 ? 'skill change' : 'skill changes'} not saved yet</span
-        ><button
+        <span>
+          {changed.length}
+          {changed.length === 1 ? 'skill change' : 'skill changes'} not saved yet
+        </span><button
           type="button"
           class="primary-button"
           disabled={saving.busy || baseRevision !== shown.settings.revision}
-          onclick={() => void save()}>Save</button
-        ><button type="button" disabled={saving.busy} onclick={discard}>Discard</button>
+          onclick={() => void save()}
+        >
+          Save
+        </button><button type="button" disabled={saving.busy} onclick={discard}>Discard</button>
       </div>{/if}
     <p class="muted">
       {catalog.length} matching skills. Choices here affect future runs; each run records what it actually
@@ -316,18 +325,18 @@
               aria-expanded={open}
               onclick={() => (selectedSkill = open ? '' : skill.id)}
             >
-              <span class="row-top"
-                ><strong>{visible(skill.name)}</strong><span class="chevron" aria-hidden="true"
-                  >›</span
-                ></span
-              >
-              <span class="row-description"
-                >{visible(open ? skill.description : skill.short || skill.description)}</span
-              >
-              <span class="muted"
-                >{visible(skill.source)}{#if skill.topic}
-                  · {visible(skill.topic)}{/if}</span
-              >
+              <span class="row-top">
+                <strong>{visible(skill.name)}</strong><span class="chevron" aria-hidden="true">
+                  ›
+                </span>
+              </span>
+              <span class="row-description">
+                {visible(open ? skill.description : skill.short || skill.description)}
+              </span>
+              <span class="muted">
+                {visible(skill.source)}{#if skill.topic}
+                  · {visible(skill.topic)}{/if}
+              </span>
             </button>
             <div
               class="segmented skill-mode"
@@ -337,8 +346,10 @@
               {#each MODES as [mode, label] (mode)}<button
                   type="button"
                   aria-pressed={skillMode(skill.id) === mode}
-                  onclick={() => setMode(skill.id, mode)}>{label}</button
-                >{/each}
+                  onclick={() => setMode(skill.id, mode)}
+                >
+                  {label}
+                </button>{/each}
             </div>
           </div>
           {#if open}
@@ -379,10 +390,10 @@
     {#if managed}
       <div class="pin-bar">
         <SourcePin {projectId} overview={managed} skills={shown} changed={pinsChanged} />
-        <span class="muted"
-          >Pins a managed source's fetched revision for runs started from now; the deployment's
-          sources are in Settings → Connectors &amp; skills.</span
-        >
+        <span class="muted">
+          Pins a managed source's fetched revision for runs started from now; the deployment's
+          sources are in Settings → Connectors &amp; skills.
+        </span>
       </div>
     {/if}
     <div class="browser-columns" style:--detail-width={`${detailWidth}px`}>
@@ -395,13 +406,12 @@
             aria-pressed={selectedSource === item.source}
             onclick={() => (selectedSource = item.source)}
           >
-            <span class="row-top"
-              ><strong>{visible(item.source)}</strong><span class="mode">r{item.revision}</span
-              ></span
-            >
-            <span class="muted"
-              >{item.skills.length} skills · imported {formatTime(item.pinned.created)}</span
-            >
+            <span class="row-top">
+              <strong>{visible(item.source)}</strong><span class="mode">r{item.revision}</span>
+            </span>
+            <span class="muted">
+              {item.skills.length} skills · imported {formatTime(item.pinned.created)}
+            </span>
           </button>
         {:else}<p class="muted">No sources are pinned.</p>{/each}
       </section>
@@ -436,8 +446,7 @@
       <p class="muted">
         These override the import pass. Change them with <code>skills override</code>.
       </p>
-      {#if overrides && (overrides.skills.length || overrides.unbound.length || overrides.approved.length || overrides.prefixes.length)}<ul
-        >
+      {#if overrides && (overrides.skills.length || overrides.unbound.length || overrides.approved.length || overrides.prefixes.length)}<ul>
           {#each overrides.skills as item}<li>
               <code>{item.skill}</code>: {item.fields.join('; ')}
             </li>{/each}{#each overrides.unbound as item}<li>
@@ -461,38 +470,44 @@
       <div class="bulk-actions" aria-label="Apply to matching skills">
         <span>Set matching skills:</span><button
           type="button"
-          onclick={() => catalog.forEach((item) => setMode(item.id, 'available'))}>Available</button
-        ><button type="button" onclick={() => catalog.forEach((item) => setMode(item.id, 'always'))}
-          >Always loaded</button
-        ><button
-          type="button"
-          onclick={() => catalog.forEach((item) => setMode(item.id, 'excluded'))}>Excluded</button
+          onclick={() => catalog.forEach((item) => setMode(item.id, 'available'))}
         >
+          Available
+        </button><button
+          type="button"
+          onclick={() => catalog.forEach((item) => setMode(item.id, 'always'))}
+        >
+          Always loaded
+        </button><button
+          type="button"
+          onclick={() => catalog.forEach((item) => setMode(item.id, 'excluded'))}
+        >
+          Excluded
+        </button>
       </div>
       <div class="rules-list">
-        {#each catalog as skill (skill.id)}<label
-            ><span
-              ><strong>{visible(skill.name)}</strong><small class="muted">{visible(skill.id)}</small
-              ></span
-            ><select
+        {#each catalog as skill (skill.id)}<label>
+            <span>
+              <strong>{visible(skill.name)}</strong><small class="muted">{visible(skill.id)}</small>
+            </span><select
               value={skillMode(skill.id)}
               onchange={(event) =>
                 setMode(skill.id, event.currentTarget.value as 'available' | 'always' | 'excluded')}
-              ><option value="available">Available</option><option value="always"
-                >Always loaded</option
-              ><option value="excluded">Excluded</option></select
-            ></label
-          >{:else}<p class="muted">No skills match the current filters.</p>{/each}
+            >
+              <option value="available">Available</option><option value="always">
+                Always loaded
+              </option><option value="excluded">Excluded</option>
+            </select>
+          </label>{:else}<p class="muted">No skills match the current filters.</p>{/each}
       </div>
       <details>
         <summary>Edit IDs directly, including excluded skills without metadata</summary>
         <div class="manual-rules">
-          <label
-            >Always loaded IDs, one per line<textarea rows="5" bind:value={always}
-            ></textarea></label
-          ><label
-            >Excluded IDs, one per line<textarea rows="5" bind:value={excluded}></textarea></label
-          >
+          <label>
+            Always loaded IDs, one per line<textarea rows="5" bind:value={always}></textarea>
+          </label><label>
+            Excluded IDs, one per line<textarea rows="5" bind:value={excluded}></textarea>
+          </label>
         </div>
       </details>
       {#if saving.error}<ErrorMessage error={saving.error} />
@@ -516,15 +531,19 @@
               This draft began at revision {baseRevision}; current revision is {shown.settings
                 .revision}. Compare the pending choices with the current rules before applying them.
             </p>
-            <button onclick={() => (baseRevision = shown!.settings.revision)}
-              >Use current revision for this reviewed draft</button
-            >{/if}
+            <button onclick={() => (baseRevision = shown!.settings.revision)}>
+              Use current revision for this reviewed draft
+            </button>{/if}
           <div class="bulk-actions">
             <button
               type="button"
               disabled={saving.busy || baseRevision !== shown.settings.revision}
-              onclick={() => void save()}>Save at revision {shown.settings.revision}</button
-            ><button type="button" disabled={saving.busy} onclick={discard}>Discard draft</button>
+              onclick={() => void save()}
+            >
+              Save at revision {shown.settings.revision}
+            </button><button type="button" disabled={saving.busy} onclick={discard}>
+              Discard draft
+            </button>
           </div>
         </section>{:else}<p class="muted">No pending changes.</p>{/if}
     </section>

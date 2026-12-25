@@ -99,13 +99,13 @@
       {#if live}<span class="session-dot" aria-hidden="true"></span>{/if}
       <strong>{agentName(run, record)}</strong>
       <span class="pill" class:running={live}>{standing(run, record)}</span>
-      <span class="muted"
-        >{live
+      <span class="muted">
+        {live
           ? `since ${clock(run.started_at)}`
           : record?.ended_at
             ? `${clock(run.started_at)}–${clock(record.ended_at)}`
-            : clock(run.started_at)}</span
-      >
+            : clock(run.started_at)}
+      </span>
     </div>
     {#if live}
       {#if record && run.role !== 'main' && record.kind === 'task' && briefView(record).note}<p
@@ -116,13 +116,13 @@
     {:else}<p class="agent-task">{summary(run, record)}</p>{/if}
     {#if by}<p class="agent-by muted">Delegated by {by}</p>{/if}
     <div class="agent-detail">
-      <span
-        >{run.alias ? visible(run.alias) : 'Default model'} · {run.role === 'main'
+      <span>
+        {run.alias ? visible(run.alias) : 'Default model'} · {run.role === 'main'
           ? 'main agent'
           : record?.kind === 'check'
             ? 'independent check'
-            : 'subagent'}</span
-      >
+            : 'subagent'}
+      </span>
       <a href={runHref(projectId, sessionId, run.name)}>Transcript</a>
       <!-- What the agent's model was given, and how its context was folded. -->
       <SavedContext

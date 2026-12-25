@@ -200,6 +200,20 @@ describe("a document's macros", () => {
     expect(shown).toContain('<span class="math math-inline"><span class="katex">');
   });
 
+  it('may not hide a definition behind a command that reads `%` as a character', () => {
+    // KaTeX reads the link of \href so. A formula that calls it by another name would
+    // define macros where the check sees a comment, and its work could grow without bound.
+    const macros = macroSet({ '\\foo': '\\href', '\\bar': '{\\url{x}}', '\\R': '\\mathbb{R}' });
+    const source = '$\\foo{%}{x}\\def\\a{xyz}\\a\\a$\n';
+    const rendered = renderDocument(source, { blocks: [], macros });
+    expect(rendered.html).not.toContain('class="katex"');
+    expect(macros.definitions).toEqual({ '\\R': '\\mathbb{R}' });
+    expect(macros.problems).toEqual([
+      '\\foo uses \\href, which is off here',
+      '\\bar uses \\url, which is off here',
+    ]);
+  });
+
   it('are left out when they define others, use an argument twice, or are too many or long', () => {
     const definitions: Record<string, string> = {
       '\\ok': '\\left|#1\\right|',

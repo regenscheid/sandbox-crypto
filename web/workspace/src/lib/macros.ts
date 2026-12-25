@@ -13,18 +13,20 @@
  *   characters;
  * - none whose definition defines another, as `\def` does, or uses one of its arguments
  *   more than once, which would let a macro multiply what it is given;
+ * - none with a command that KaTeX runs only when trusted, as `\href`: it does nothing
+ *   here, and a formula could define macros unseen behind it (texDefinitions.ts);
  * - and as KaTeX renders a formula, each expansion of one of them counts its definition's
  *   characters, and a formula whose macros expand to more than `MAX_EXPANDED` in all is
  *   not rendered, but shown as written with why.
  *
  * The server leaves out of the front matter's macros those that define others, use an
- * argument twice, expand into themselves, or expand to more than its own limit
- * (documents/frontmatter.py), and warns of each; the browser checks again what it is
- * given. A set of macros has a key (`MacroSet.key`), which the page's caches of KaTeX's
- * results and of model repairs are kept by, since a formula renders otherwise under
- * other macros.
+ * argument twice, have such a command, expand into themselves, or expand to more than its
+ * own limit (documents/frontmatter.py), and warns of each; the browser checks again what
+ * it is given. A set of macros has a key (`MacroSet.key`), which the page's caches of
+ * KaTeX's results and of model repairs are kept by, since a formula renders otherwise
+ * under other macros.
  */
-import { definesMacros } from './texDefinitions';
+import { definesMacros, needsTrust } from './texDefinitions';
 
 export const MAX_MACROS = 200;
 /** Characters in one macro's definition. */
@@ -108,6 +110,11 @@ export function macroSet(definitions: Readonly<Record<string, string>>, scope = 
     const defines = definesMacros(definition);
     if (defines !== null) {
       problems.push(`${name} defines another (\\${defines})`);
+      continue;
+    }
+    const trusted = needsTrust(definition);
+    if (trusted !== null) {
+      problems.push(`${name} uses \\${trusted}, which is off here`);
       continue;
     }
     const repeated = repeatedArgument(definition);

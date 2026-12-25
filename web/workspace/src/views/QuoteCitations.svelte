@@ -35,12 +35,13 @@
         <strong
           class:supported={check.verdict === 'supported'}
           class:unsupported={check.verdict === 'unsupported'}
-          >{VERDICT_WORDS[check.verdict] ?? visible(String(check.verdict))}</strong
         >
+          {VERDICT_WORDS[check.verdict] ?? visible(String(check.verdict))}
+        </strong>
         by
-        <a href={reviewHref(projectId, check.session, check.review_id)}
-          >review {visible(check.review_id)}</a
-        >
+        <a href={reviewHref(projectId, check.session, check.review_id)}>
+          review {visible(check.review_id)}
+        </a>
         <span class="muted">({checkText(check)})</span>
         <details>
           <summary>Its explanation</summary>

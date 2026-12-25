@@ -54,18 +54,18 @@
   {#if listing}
     {#each listing.grants as grant (grant.grant_id)}
       <div class="grant-row">
-        <span class="what"
-          ><strong>{visible(grantLabel(grant))}</strong><small class="muted"
-            >{grant.scope === 'project'
+        <span class="what">
+          <strong>{visible(grantLabel(grant))}</strong><small class="muted">
+            {grant.scope === 'project'
               ? 'This project'
               : `Session ${visible(grant.session ?? '')}`}{#if grant.expires_at}
               · until {formatTime(grant.expires_at)}{/if} · {grant.last_used_at
               ? `last used ${formatTime(grant.last_used_at)}`
-              : 'not used yet'}</small
-          ></span
-        ><button type="button" disabled={busy} onclick={() => void revoke(grant.grant_id)}
-          >Revoke</button
-        >
+              : 'not used yet'}
+          </small>
+        </span><button type="button" disabled={busy} onclick={() => void revoke(grant.grant_id)}>
+          Revoke
+        </button>
       </div>
     {:else}
       <p class="muted">None. Requests the policy asks about wait for your answer in the chat.</p>

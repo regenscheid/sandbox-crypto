@@ -71,8 +71,9 @@
 </script>
 
 <button disabled={busy} onclick={load}>Preview patch</button>
-{#if suggested}<button disabled={busy} onclick={() => void decline()}>Decline suggestion</button
-  >{/if}
+{#if suggested}<button disabled={busy} onclick={() => void decline()}>
+    Decline suggestion
+  </button>{/if}
 {#if preview}
   <PatchPreviewView
     {preview}

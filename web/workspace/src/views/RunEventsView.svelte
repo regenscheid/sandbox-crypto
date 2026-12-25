@@ -81,11 +81,15 @@
   <a href={treeHref(projectId, sessionId)}>Run tree</a> /
 </nav>
 <nav class="agent-trail" aria-label="Breadcrumb">
-  <a href={sessionHref(projectId, sessionId)}>Session</a
-  >{#each trail as step (step.run.name)}{' › '}{#if step.run.name === name}<span aria-current="page"
-        >{step.name}</span
-      >{:else}<a href={runHref(projectId, sessionId, step.run.name)}>{step.name}</a
-      >{/if}{/each}{#if !self}{' › '}<span aria-current="page">{visible(name)}</span>{/if}
+  <a href={sessionHref(projectId, sessionId)}>
+    Session
+  </a>{#each trail as step (step.run.name)}{' › '}{#if step.run.name === name}<span
+        aria-current="page"
+      >
+        {step.name}
+      </span>{:else}<a href={runHref(projectId, sessionId, step.run.name)}>
+        {step.name}
+      </a>{/if}{/each}{#if !self}{' › '}<span aria-current="page">{visible(name)}</span>{/if}
 </nav>
 <h1>{self ? self.name : `Run ${visible(name)}`}</h1>
 {#if self && self.run.role !== 'main'}
@@ -119,6 +123,8 @@
     onclick={() => {
       void read();
       void readTree();
-    }}>{caught ? 'Read newer events' : 'Read more events'}</button
+    }}
   >
+    {caught ? 'Read newer events' : 'Read more events'}
+  </button>
 {/if}

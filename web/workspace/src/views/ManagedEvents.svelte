@@ -64,26 +64,29 @@
     void load();
   }}
 >
-  <label
-    >Record <select bind:value={kind}
-      ><option value="">Any kind</option
-      >{#each ['server', 'credential', 'project', 'assignment', 'source'] as item (item)}<option
-          value={item}>{item}</option
-        >{/each}</select
-    ></label
-  >
-  <label
-    >Name <input bind:value={name} maxlength="200" placeholder="such as notes or p1/notes" /></label
-  >
-  <label
-    >Way <select bind:value={way}
-      ><option value="">Any way</option><option value="app">the app</option><option value="cli"
-        >the CLI</option
-      ><option value="file">a file</option><option value="owner">observed by control</option><option
-        value="migration">the store's migration</option
-      ></select
-    ></label
-  >
+  <label>
+    Record <select bind:value={kind}>
+      <option value="">
+        Any kind
+      </option>{#each ['server', 'credential', 'project', 'assignment', 'source'] as item (item)}<option
+          value={item}
+        >
+          {item}
+        </option>{/each}
+    </select>
+  </label>
+  <label>
+    Name <input bind:value={name} maxlength="200" placeholder="such as notes or p1/notes" />
+  </label>
+  <label>
+    Way <select bind:value={way}>
+      <option value="">Any way</option><option value="app">the app</option><option value="cli">
+        the CLI
+      </option><option value="file">a file</option><option value="owner">
+        observed by control
+      </option><option value="migration">the store's migration</option>
+    </select>
+  </label>
   <label>Actor <input bind:value={actor} maxlength="200" placeholder="such as cli:andy" /></label>
   <button type="submit" disabled={loading}>Filter</button>
 </form>
@@ -104,13 +107,13 @@
         <tr class:refused={event.outcome === 'refused'}>
           <td>{formatTime(event.at)}</td>
           <td>{visible(event.actor)} <span class="muted">({event.way})</span></td>
-          <td
-            >{visible(event.operation)}
+          <td>
+            {visible(event.operation)}
             {#if event.kind}{event.kind}{/if} <code>{visible(event.name)}</code>
-            {#if event.after !== event.before}<span class="muted"
-                >r{event.before} → r{event.after}</span
-              >{/if}</td
-          >
+            {#if event.after !== event.before}<span class="muted">
+                r{event.before} → r{event.after}
+              </span>{/if}
+          </td>
           <td>{eventDetail(event)}</td>
           <td>
             {#if event.undo}
@@ -139,9 +142,9 @@
     </tbody>
   </table>
 </div>
-{#if next !== null}<button type="button" disabled={loading} onclick={() => void load(true)}
-    >Load older events</button
-  >{/if}
+{#if next !== null}<button type="button" disabled={loading} onclick={() => void load(true)}>
+    Load older events
+  </button>{/if}
 
 <style>
   .event-filters {

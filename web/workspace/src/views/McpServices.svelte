@@ -258,19 +258,17 @@
     </p>
   {/if}
   <div class="mcp-filters">
-    <label
-      >Search services <input
-        type="search"
-        bind:value={search}
-        placeholder="Name or purpose"
-      /></label
-    ><label
-      >Observation <select value={filter} onchange={(event) => (filter = event.currentTarget.value)}
-        ><option value="all">All</option><option value="listed">Listed in a run</option><option
-          value="unavailable">Listing failed</option
-        ><option value="unobserved">No observation</option></select
-      ></label
-    ><button type="button" onclick={() => void load()}>Refresh records</button>
+    <label>
+      Search services <input type="search" bind:value={search} placeholder="Name or purpose" />
+    </label><label>
+      Observation <select value={filter} onchange={(event) => (filter = event.currentTarget.value)}>
+        <option value="all">All</option><option value="listed">Listed in a run</option><option
+          value="unavailable"
+        >
+          Listing failed
+        </option><option value="unobserved">No observation</option>
+      </select>
+    </label><button type="button" onclick={() => void load()}>Refresh records</button>
   </div>
   <p class="muted">
     {filtered.length} of {services.length} configured services. {shown.observation_scope} Inspected {shown.inspected_runs}
@@ -289,21 +287,21 @@
             tab = 'overview';
           }}
         >
-          <span class="row-top"
-            ><strong>{visible(service.name)}</strong>{#if isOff(service.name)}<span class="pill"
-                >Off</span
-              >{/if}<span class="state">{stateText(service)}</span></span
-          >
-          <span
-            >{service.unlisted
+          <span class="row-top">
+            <strong>{visible(service.name)}</strong>{#if isOff(service.name)}<span class="pill">
+                Off
+              </span>{/if}<span class="state">{stateText(service)}</span>
+          </span>
+          <span>
+            {service.unlisted
               ? "Not given to this workspace: control's status names it for this project"
               : service.purpose
                 ? visible(service.purpose)
-                : 'No purpose configured'}</span
-          >
-          {#if service.observation}<small class="muted"
-              >Observed {formatTime(service.observation.at)}</small
-            >{/if}
+                : 'No purpose configured'}
+          </span>
+          {#if service.observation}<small class="muted">
+              Observed {formatTime(service.observation.at)}
+            </small>{/if}
         </button>
       {:else}<p class="muted">
           {services.length
@@ -329,23 +327,24 @@
         </p>
         {#if settings}
           <div class="connector-switch">
-            <span
-              ><strong
-                >{isOff(current.name) ? 'Off for this project' : 'On for this project'}</strong
-              ><small class="muted"
-                >{isOff(current.name)
+            <span>
+              <strong>
+                {isOff(current.name) ? 'Off for this project' : 'On for this project'}
+              </strong><small class="muted">
+                {isOff(current.name)
                   ? 'Agents in this project are not offered its tools, and their calls to it are refused.'
-                  : "This project's agents can use its tools, as the policy allows."}</small
-              ></span
-            >
+                  : "This project's agents can use its tools, as the policy allows."}
+              </small>
+            </span>
             <button
               type="button"
               class:primary-button={isOff(current.name)}
               disabled={toggling || (isOff(current.name) && blocked !== null)}
               title={isOff(current.name) ? (blocked ?? undefined) : undefined}
               onclick={() => void toggle(current.name)}
-              >{isOff(current.name) ? 'Turn on' : 'Turn off'}</button
             >
+              {isOff(current.name) ? 'Turn on' : 'Turn off'}
+            </button>
           </div>
           {#if isOff(current.name) && blocked}<p class="admin-only">
               {blocked} Turning a service on widens what agents may reach.
@@ -383,8 +382,10 @@
         </p>
         <button
           disabled={checking || !shown.checks || current.state === 'not_in_policy'}
-          onclick={() => void check()}>{checking ? 'Checking…' : 'Check availability'}</button
+          onclick={() => void check()}
         >
+          {checking ? 'Checking…' : 'Check availability'}
+        </button>
         <p class="muted">
           {!shown.checks
             ? 'The availability check is not configured in this workspace.'
@@ -409,8 +410,9 @@
               aria-selected={tab === choice}
               class:active={tab === choice}
               onclick={() => (tab = choice as typeof tab)}
-              >{choice.slice(0, 1).toUpperCase() + choice.slice(1)}</button
             >
+              {choice.slice(0, 1).toUpperCase() + choice.slice(1)}
+            </button>
           {/each}
         </div>
         {#if tab === 'overview'}

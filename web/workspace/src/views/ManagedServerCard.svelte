@@ -87,18 +87,20 @@
   <header>
     <h3>{visible(server.name)}</h3>
     <span class="pill {standing.tone}" title={standing.detail}>{standing.label}</span>
-    {#if label}<span class="pill info" title={`Applied from ${label}`}>file {visible(label)}</span
-      >{/if}
-    {#if server.meta.detached_from}<span class="muted"
-        >detached from {visible(server.meta.detached_from)}</span
-      >{/if}
+    {#if label}<span class="pill info" title={`Applied from ${label}`}>
+        file {visible(label)}
+      </span>{/if}
+    {#if server.meta.detached_from}<span class="muted">
+        detached from {visible(server.meta.detached_from)}
+      </span>{/if}
   </header>
   <p>{server.about ? visible(server.about) : 'No purpose given.'}</p>
   <dl class="facts">
     <dt>URL</dt>
     <dd>
-      {#if server.url}<code title={visible(server.url)}>{visible(server.host ?? server.url)}</code
-        >{:else}The URL each project's policy declares{/if}
+      {#if server.url}<code title={visible(server.url)}>
+          {visible(server.host ?? server.url)}
+        </code>{:else}The URL each project's policy declares{/if}
       <span class="muted">· MCP {visible(server.mcp_revision)}</span>
     </dd>
     <dt>Authentication</dt>
@@ -110,11 +112,11 @@
           : server.auth === 'oauth'
             ? `OAuth${server.scopes.length ? `, asking ${server.scopes.map(visible).join(' ')}` : ''}`
             : 'None'}
-      {#if server.auth === 'headers' || server.auth === 'bearer'}<span class="muted"
-          >· provider <code>{visible(server.provider)}</code>{server.adopted
+      {#if server.auth === 'headers' || server.auth === 'bearer'}<span class="muted">
+          · provider <code>{visible(server.provider)}</code>{server.adopted
             ? ", the operator's"
-            : ''}</span
-        >{/if}
+            : ''}
+        </span>{/if}
     </dd>
     {#if oauth}
       <ConnectionFacts found={connection} failure={connectionFailure} />
@@ -141,9 +143,9 @@
         <li>
           <a href={mcpHref(assigned.project, server.name)}>{visible(assigned.project)}</a>
           <span class="pill {words.tone}">{words.label}</span>
-          {#if fileLabel(assigned.meta)}<span class="muted"
-              >assigned by the file {visible(fileLabel(assigned.meta)!)}</span
-            >{/if}
+          {#if fileLabel(assigned.meta)}<span class="muted">
+              assigned by the file {visible(fileLabel(assigned.meta)!)}
+            </span>{/if}
           {#if words.detail && words.key !== 'served' && !(oauth && CONNECTION_STATES.has(words.key))}<p
               class="muted"
             >
@@ -242,9 +244,9 @@
       {/if}
     {/if}
     {#each awaitingClassification as assigned (assigned.project)}
-      <a class="classify" href={mcpHref(assigned.project, server.name)}
-        >Classify in {visible(assigned.project)}</a
-      >
+      <a class="classify" href={mcpHref(assigned.project, server.name)}>
+        Classify in {visible(assigned.project)}
+      </a>
     {/each}
     {#if server.meta.status === 'disabled'}
       <ConfirmAction
