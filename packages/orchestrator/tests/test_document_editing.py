@@ -10,7 +10,17 @@ from typing import Any, cast
 import pytest
 
 from sandbox_science.orchestrator.control import Tx
-from sandbox_science.orchestrator.documents import USER, Author, DocumentError, DocumentStore
+from sandbox_science.orchestrator.documents import (
+    USER,
+    Author,
+    DocumentError,
+    DocumentStore,
+    blocks,
+    engine,
+    operations,
+    source,
+)
+from sandbox_science.orchestrator.documents import store as store_module
 
 AGENT = Author(kind="agent", session_id="a", run_id="run-a", role="main")
 
@@ -301,6 +311,9 @@ def test_editing_preparation_runs_outside_writer_transaction(store: DocumentStor
         return original(text, **kept)
 
     monkeypatch.setattr(module, "parse", checked)
+    # A source edit parses where its operations are derived, which is this module's only
+    # parse of the draft since the store stopped parsing it again.
+    monkeypatch.setattr(source, "parse", checked)
     store.apply_patch(
         "p", doc, patch, base=2, author=USER, reason="reviewed", operation_id="reviewed"
     )
@@ -371,3 +384,29 @@ def test_a_change_whose_real_commit_fails_leaves_no_parse_behind(
         assert store.mapped("p", doc).span_ids == fresh.mapped("p", doc).span_ids
     finally:
         fresh.close()
+
+
+def test_a_source_edit_parses_the_draft_once(store: DocumentStore, monkeypatch: pytest.MonkeyPatch):
+    """What a whole-document save costs, which is the editor's every save (LD-13).
+
+    Three parses of the text, and no more: one to derive the block operations from the
+    draft, one to check that they reproduce it, and one to apply them to the revision as
+    it stands, which may be a later one. The draft's parse is the revision's too; parsing
+    and normalizing it again, as this path did, cost as much as deriving the whole patch
+    and refused a plausible 446 KiB document that the build before could edit, since every
+    parse of a change shares one deadline (``blocks.PARSE_SECONDS``).
+    """
+    doc = create(store)
+    parses: list[int] = [0]
+    original = blocks.parse
+
+    def counted(*args: Any, **kept: Any):
+        parses[0] += 1
+        return original(*args, **kept)
+
+    for module in (blocks, engine, operations, source, store_module):
+        if getattr(module, "parse", None) is original:
+            monkeypatch.setattr(module, "parse", counted)
+    result = edit(store, doc, 1, "# Heading\n\nFirst $x$ and $y$ again.\n\nLast.\n")
+    assert result.outcome == "applied"
+    assert parses[0] == 3

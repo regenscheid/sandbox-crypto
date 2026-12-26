@@ -888,7 +888,9 @@ class DocumentStore:
         check_text(text)
         mapped = self.mapped(project_id, reference, base)
         budget = Budget()
-        operations = source_operations(mapped, text, budget)
+        # `made`, the draft parsed and normalized, is the revision this edit writes when
+        # no rebase is needed; deriving the operations made it, so it is not made again.
+        operations, made = source_operations(mapped, text, budget)
         if not operations and mapped.block_ids:
             # Whitespace-only changes still take the named, fenced patch path.
             operations = _operations(
@@ -903,8 +905,6 @@ class DocumentStore:
         why = _reason(reason, author)
         raw = [op.model_dump(mode="json", by_alias=True) for op in operations]
         submission = _Submission(new_id("patch"), base, operations, raw, why, author)
-        budget.charge(len(text))
-        made = normalize(parse(text, budget=budget), budget=budget)
         prepared = self._prepare_patch(project_id, reference, submission, budget)
         if prepared is not None and prepared.applied is not None and prepared.allocate is not None:
             if prepared.key[1] == base:

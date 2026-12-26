@@ -186,7 +186,7 @@ def test_a_parse_past_its_processor_time_refuses_the_change(
     """On a clock that moves on by a millisecond each time it is read, which the parser
     does before each of its steps: a text whose parse passes the change's processor time
     is refused, and refused as the request's own fault, since a text cannot be parsed in
-    part. 1 MiB of `[`, the most a revision holds, took 34 s to parse, and 69 s saved."""
+    part. 1 MiB of `[`, the most a revision holds, took 35.9 s to parse, and 71.6 s saved."""
     reads = itertools.count()
     monkeypatch.setattr(time, "thread_time", lambda: next(reads) / 1000)
     monkeypatch.setattr(blocks, "PARSE_SECONDS", 0.005)

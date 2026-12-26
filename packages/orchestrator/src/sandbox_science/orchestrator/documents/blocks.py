@@ -40,16 +40,28 @@ MAX_SPANS: Final = 20_000
 MAX_PARSED: Final = 16 * 1024 * 1024
 """Characters one change may parse in all: a patch parses the text again after each
 operation, and normalization parses it again to check its conversions."""
-PARSE_SECONDS: Final = 10.0
+PARSE_SECONDS: Final = 30.0
 """The processor time one change may spend parsing, over every parse it makes.
 
 Characters are no measure of the work: a text of this size as a researcher writes it
 parses in a fraction of a second, where one made to be slow takes tens of seconds. At the
 1 MiB a revision holds, the whole of this repository's documentation parses at 0.06 to
-0.08 s a file, 1 MiB of prose in 0.11 s, and the slowest text within the limits on blocks
-and formulas that we could build, of tables 40 columns wide, in 1.4 s, or 3.0 s saved
-with one LaTeX delimiter in it, which makes normalization parse it once more. The same
-size of `[` took 34 s, and 69 s with that delimiter."""
+0.08 s a file, and 1 MiB of prose well under a second.
+
+The figure is what the largest document a researcher can write costs to edit, not to save:
+the whole-document editor sends the draft as a source edit, which parses it to derive the
+block operations, again to check that they reproduce it, and again to apply them. Measured
+on this machine, a one-cell edit of a 1 MiB table 40 columns wide (91,200 cells, the
+slowest shape we can build within the limits on blocks and formulas) takes 11.7 s over
+three parses, or 15.7 s over four when the document holds one `\\(…\\)`, which normalization
+parses once more to check its conversion. Thirty seconds leaves that about twice over for a
+slower machine, and still refuses 1 MiB of `[` (35.9 s here) and the same with that
+delimiter (71.6 s). It does not separate slow-to-parse text from a large document, because
+the two overlap: 1 MiB of `&#` costs 14.6 s, less than editing that table.
+
+The deadline is read between the parser's steps, so a change takes it and the step in
+progress. One step can be long: at 1 MiB a single call of the inline link rule ran 12.3 s,
+and against a 10 s deadline such a text was refused after 13.9 s."""
 
 STRUCTURAL: Final = frozenset({"heading", "table", "figure", "container"})
 """The kinds of structural blocks (LD-40); a figure is a paragraph holding one image."""
@@ -479,8 +491,10 @@ def _tokens(text: str, *, documents: bool, profile: str, deadline: float) -> lis
         raise DocumentError(
             INVALID_REQUEST,
             f"checking this change took more than {PARSE_SECONDS:g} seconds of processor "
-            "time: its text, or a text an operation brings in, is slow to parse, such as "
-            "a long run of brackets or of character references",
+            "time, so nothing of it was saved: change a smaller part of the document at a "
+            "time, by block, or save a shorter text. Some shapes of text also take far "
+            "longer to check than their length suggests, a long run of brackets or of "
+            "character references among them",
         ) from None
 
 

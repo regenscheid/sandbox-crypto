@@ -521,20 +521,34 @@ def test_create_is_idempotent_too(store: DocumentStore) -> None:
         store.create("p1", name="n", title="N", text="y\n", author=AGENT, operation_id="c2")
 
 
-@pytest.mark.parametrize("save", ["create", "save_text"])
+@pytest.mark.parametrize("save", ["create", "save_text", "source"])
 def test_a_save_whose_text_is_too_slow_to_parse_is_refused(
     store: DocumentStore, monkeypatch: pytest.MonkeyPatch, save: str
 ) -> None:
     """Agent text is untrusted (threat model, A3) and 1 MiB of `[`, which a revision
-    holds, took 34 s of a worker thread to parse, 69 s with one LaTeX delimiter in it,
+    holds, took 35.9 s of a worker thread to parse, 71.6 s with one LaTeX delimiter in it,
     while a document as a researcher writes it takes a fraction of a second. The save is
-    refused as the request's own fault, with what to do, and nothing of it is kept."""
+    refused as the request's own fault, with what to do, and nothing of it is kept.
+
+    `source` is the path the whole-document editor saves through, and the one that parses
+    the most: the draft is parsed to derive its block operations, again to check that they
+    reproduce it, and again to apply them. The deadline is one change's, so those parses
+    share it."""
     store.create("p1", name="doc", title="D", text="First.\n", author=USER)
     text = "A paragraph with $x$ in it, and a [link](a.md).\n"
     saves = {
         "create": lambda: store.create("p1", name="slow", title="S", text=text, author=AGENT),
         "save_text": lambda: store.save_text(
             "p1", "doc", base=1, text=text, author=USER, reason="saved"
+        ),
+        "source": lambda: store.edit_source(
+            "p1",
+            "doc",
+            base=1,
+            text=text,
+            author=USER,
+            reason="saved",
+            operation_id="slow-source",
         ),
     }
     reads = itertools.count()
@@ -543,6 +557,10 @@ def test_a_save_whose_text_is_too_slow_to_parse_is_refused(
     with pytest.raises(DocumentError, match="seconds of processor time") as raised:
         saves[save]()
     assert raised.value.kind == "invalid_request"
+    # What happened and what to do, without naming a cause the refusal cannot know: a
+    # document with no bracket and no character reference reaches this too, by its size.
+    assert "change a smaller part of the document" in str(raised.value)
+    assert "also take far longer" in str(raised.value)
     monkeypatch.undo()
     assert [found.name for found in store.documents("p1")] == ["doc"]
     assert store.revision("p1", "doc").text == "First.\n"
