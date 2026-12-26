@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import hashlib
 import re
-import time
 from bisect import bisect_right
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
@@ -29,7 +28,7 @@ from markdown_it.token import Token
 
 from .errors import INVALID_REQUEST, DocumentError
 from .frontmatter import FrontMatter, read_front_matter
-from .parser import CONTAINER, PROFILE, LateError, Provenance, tokens
+from .parser import CONTAINER, PROFILE, Provenance, tokens
 
 MAX_TEXT_BYTES: Final = 1024 * 1024
 """A revision's text, in UTF-8."""
@@ -40,28 +39,6 @@ MAX_SPANS: Final = 20_000
 MAX_PARSED: Final = 16 * 1024 * 1024
 """Characters one change may parse in all: a patch parses the text again after each
 operation, and normalization parses it again to check its conversions."""
-PARSE_SECONDS: Final = 30.0
-"""The processor time one change may spend parsing, over every parse it makes.
-
-Characters are no measure of the work: a text of this size as a researcher writes it
-parses in a fraction of a second, where one made to be slow takes tens of seconds. At the
-1 MiB a revision holds, the whole of this repository's documentation parses at 0.06 to
-0.08 s a file, and 1 MiB of prose well under a second.
-
-The figure is what the largest document a researcher can write costs to edit, not to save:
-the whole-document editor sends the draft as a source edit, which parses it to derive the
-block operations, again to check that they reproduce it, and again to apply them. Measured
-on this machine, a one-cell edit of a 1 MiB table 40 columns wide (91,200 cells, the
-slowest shape we can build within the limits on blocks and formulas) takes 11.7 s over
-three parses, or 15.7 s over four when the document holds one `\\(…\\)`, which normalization
-parses once more to check its conversion. Thirty seconds leaves that about twice over for a
-slower machine, and still refuses 1 MiB of `[` (35.9 s here) and the same with that
-delimiter (71.6 s). It does not separate slow-to-parse text from a large document, because
-the two overlap: 1 MiB of `&#` costs 14.6 s, less than editing that table.
-
-The deadline is read between the parser's steps, so a change takes it and the step in
-progress. One step can be long: at 1 MiB a single call of the inline link rule ran 12.3 s,
-and against a 10 s deadline such a text was refused after 13.9 s."""
 
 STRUCTURAL: Final = frozenset({"heading", "table", "figure", "container"})
 """The kinds of structural blocks (LD-40); a figure is a paragraph holding one image."""
@@ -215,11 +192,9 @@ def overlaps(ranges: tuple[list[int], list[int]], start: int, end: int) -> bool:
 
 @dataclass
 class Budget:
-    """What one change may still parse: characters (``MAX_PARSED``) and processor time
-    (``PARSE_SECONDS``), both counted over every parse the change makes."""
+    """What one change may still parse, in characters (``MAX_PARSED``)."""
 
     left: int = MAX_PARSED
-    deadline: float = field(default_factory=lambda: time.thread_time() + PARSE_SECONDS)
 
     def spend(self, characters: int) -> bool:
         """Take ``characters`` from what is left, if that much is left."""
@@ -481,45 +456,21 @@ def _attrs(token: Token, kind: str) -> dict[str, object]:
     return {}
 
 
-def _tokens(text: str, *, documents: bool, profile: str, deadline: float) -> list[Token]:
-    """The parser's tokens, or the change refused once its parses have taken their
-    processor time. A text cannot be parsed in part, as a pack's links can be checked in
-    part, so what the change asked for is refused and nothing of it is kept."""
-    try:
-        return tokens(text, documents=documents, profile=profile, deadline=deadline)
-    except LateError:
-        raise DocumentError(
-            INVALID_REQUEST,
-            f"checking this change took more than {PARSE_SECONDS:g} seconds of processor "
-            "time, so nothing of it was saved: change a smaller part of the document at a "
-            "time, by block, or save a shorter text. Some shapes of text also take far "
-            "longer to check than their length suggests, a long run of brackets or of "
-            "character references among them",
-        ) from None
-
-
-def parse(
-    text: str, *, documents: bool = True, profile: str = PROFILE, budget: Budget | None = None
-) -> Parsed:
-    """The blocks and spans of ``text``, parsed within ``budget``'s processor time.
+def parse(text: str, *, documents: bool = True, profile: str = PROFILE) -> Parsed:
+    """The blocks and spans of ``text``.
 
     Its line breaks are made ``\\n`` first, as the parser package makes its own before it
     reads anything: the positions it records are then into this text. A document's text
     has them made when it is saved, but a comment's body keeps the line ends it was sent,
     and a lone carriage return among them left every position after it one line and one
     character out, which raised an ``IndexError`` or cut a block's text in the wrong place.
-
-    Without a ``budget`` the parse has ``PARSE_SECONDS`` of its own; a change that parses
-    more than once gives the same one to each parse, so that its parses together are
-    bounded, as the characters they read are (``MAX_PARSED``).
     """
     check_text(text)
     text = normalize_newlines(text)
-    deadline = (budget or Budget()).deadline
     builder = _Builder(text)
     stack: list[int] = []
     in_table = 0
-    for token in _tokens(text, documents=documents, profile=profile, deadline=deadline):
+    for token in tokens(text, documents=documents, profile=profile):
         if in_table:
             if token.type == "table_open":
                 in_table += 1

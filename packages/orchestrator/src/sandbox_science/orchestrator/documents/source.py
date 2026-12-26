@@ -15,26 +15,18 @@ from .blocks import Budget, parse
 from .engine import apply_operations
 from .errors import INVALID_REQUEST, DocumentError
 from .identity import Allocator, BlockHint, Mapped, carry
-from .normalize import Normalized, normalize
+from .normalize import normalize
 from .operations import MAX_OPERATIONS, Delete, Insert, Move, Operation, Replace
 
 
-def operations(
-    base: Mapped, text: str, budget: Budget | None = None
-) -> tuple[list[Operation], Normalized]:
-    """Derive a bounded patch, refusing source layouts it cannot reproduce safely.
-
-    The draft's parse and normalization are returned with the operations: the caller needs
-    them for the revision the draft makes, and parsing and normalizing a long text again
-    costs as much as deriving the whole patch did.
-    """
+def operations(base: Mapped, text: str, budget: Budget | None = None) -> list[Operation]:
+    """Derive a bounded patch, refusing source layouts it cannot reproduce safely."""
     budget = budget or Budget()
     budget.charge(len(text))
     # These temporary IDs are never persisted; the patch engine allocates the real IDs.
     maximum = max((int(value[1:]) for value in base.block_ids), default=0)
     spans = max((int(value[1:]) for value in base.span_ids), default=0)
-    made = normalize(parse(text, budget=budget), budget=budget)
-    parsed = made.parsed
+    parsed = normalize(parse(text), budget=budget).parsed
     roots = [(i, block) for i, block in enumerate(base.parsed.blocks) if block.parent is None]
     new_roots = [(i, block) for i, block in enumerate(parsed.blocks) if block.parent is None]
     if len(roots) * len(new_roots) > 40_000:
@@ -157,4 +149,4 @@ def operations(
                 "this source layout cannot be expressed safely as block edits; "
                 "edit a containing block",
             )
-    return result, made
+    return result

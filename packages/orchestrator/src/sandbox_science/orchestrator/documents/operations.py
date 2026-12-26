@@ -506,7 +506,7 @@ def _move(mapped: Mapped, operation: Move, budget: Budget) -> Step:
     start = _shifted(anchor.start, removal)
     if start is not None:
         budget.charge(len(taken))
-    found = parse(taken, budget=budget).blocks if start is not None else ()
+    found = parse(taken).blocks if start is not None else ()
     target = next(
         (other for other in found if (other.start, other.kind) == (start, anchor.kind)), None
     )

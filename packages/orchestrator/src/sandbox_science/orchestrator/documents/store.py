@@ -627,8 +627,7 @@ class DocumentStore:
         why = _reason(reason, author)
         request = {"create": stem, "title": title, "session": session_id, "text": text}
         # Parsed before the write lock is taken, so other changes do not wait for it.
-        budget = Budget()  # the processor time and characters this change may parse
-        made = _attempt(lambda: normalize(parse(text, budget=budget), budget=budget))
+        made = _attempt(lambda: normalize(parse(text)))
         with self.control.write() as tx:
             db = tx.sql
             replay = self._replay(db, project_id, author, operation_id, request)
@@ -734,8 +733,7 @@ class DocumentStore:
         request = {"save": reference, "base": base, "text": text}
         # Parsed, and its IDs carried from the current revision, before the write lock is
         # taken; under it, they are used if the document is still as it was.
-        budget = Budget()  # the processor time and characters this change may parse
-        made = _attempt(lambda: normalize(parse(text, budget=budget), budget=budget))
+        made = _attempt(lambda: normalize(parse(text)))
         carried = None
         if isinstance(made, Normalized):
             carried = self._prepare_save(project_id, reference, base, made)
@@ -888,9 +886,7 @@ class DocumentStore:
         check_text(text)
         mapped = self.mapped(project_id, reference, base)
         budget = Budget()
-        # `made`, the draft parsed and normalized, is the revision this edit writes when
-        # no rebase is needed; deriving the operations made it, so it is not made again.
-        operations, made = source_operations(mapped, text, budget)
+        operations = source_operations(mapped, text, budget)
         if not operations and mapped.block_ids:
             # Whitespace-only changes still take the named, fenced patch path.
             operations = _operations(
@@ -905,6 +901,8 @@ class DocumentStore:
         why = _reason(reason, author)
         raw = [op.model_dump(mode="json", by_alias=True) for op in operations]
         submission = _Submission(new_id("patch"), base, operations, raw, why, author)
+        budget.charge(len(text))
+        made = normalize(parse(text), budget=budget)
         prepared = self._prepare_patch(project_id, reference, submission, budget)
         if prepared is not None and prepared.applied is not None and prepared.allocate is not None:
             if prepared.key[1] == base:

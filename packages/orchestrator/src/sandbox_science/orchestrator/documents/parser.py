@@ -35,7 +35,6 @@ from __future__ import annotations
 
 import re
 import threading
-import time
 from array import array
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, MutableMapping
@@ -852,29 +851,7 @@ def _make(*, documents: bool = True, profile: str = PROFILE) -> MarkdownIt:
     if documents:
         container_plugin(md, CONTAINER, validate=_container_kind)
     _instrument(md, profile=profile)
-    # After the instrumenting, which records where each block rule's blocks are: this one
-    # makes no block and must stay out of that. It reads no text, so it changes nothing a
-    # parse finds; it only asks the clock (``_late``).
-    md.block.ruler.before(
-        "table", "late", _late, {"alt": ["paragraph", "reference", "blockquote", "list"]}
-    )
-    md.inline.ruler.before("text", "late", _late)
     return md
-
-
-class LateError(Exception):
-    """A parse has taken the processor time the change it is part of may spend. Raised out
-    of the parser's own rules, where the text it is reading is in no state to report."""
-
-
-def _late(state: Any, *_: object) -> bool:  # a block rule and an inline rule in one
-    """Ask the clock, before each of the parser's steps, whether the change that asked for
-    this parse still has processor time. The deadline is the parse's own (``tokens``), in
-    its ``env``, since the parsers themselves are kept and shared by their thread."""
-    deadline = cast(MutableMapping[str, Any], state.env).get("deadline")
-    if deadline is not None and time.thread_time() > deadline:
-        raise LateError
-    return False
 
 
 _local = threading.local()
@@ -892,15 +869,8 @@ def markdown(*, documents: bool = True, profile: str = PROFILE) -> MarkdownIt:
     return md
 
 
-def tokens(
-    text: str, *, documents: bool = True, profile: str = PROFILE, deadline: float | None = None
-) -> list[Token]:
-    """The tokens of ``text``, with positions recorded in their ``meta``.
-
-    ``deadline`` is a ``time.thread_time()`` by which the parse must be done: past it the
-    next step raises ``LateError``, since text made to be slow takes a hundred times the
-    processor time of text as people write it.
-    """
+def tokens(text: str, *, documents: bool = True, profile: str = PROFILE) -> list[Token]:
+    """The tokens of ``text``, with positions recorded in their ``meta``."""
     # The last line starts after either kind of line end: a document's text has its own
     # made line feeds first, but a comment's body keeps the ones it was sent, which may
     # be lone carriage returns, and the parser reads those as line ends too.
@@ -909,5 +879,4 @@ def tokens(
         # An empty line of a quote ends the text. The packages' rules for headings and
         # containers read its first character, and without its line break it has none.
         text += "\n"
-    env: MutableMapping[str, Any] = {"deadline": deadline}
-    return markdown(documents=documents, profile=profile).parse(text, env)
+    return markdown(documents=documents, profile=profile).parse(text, {})
