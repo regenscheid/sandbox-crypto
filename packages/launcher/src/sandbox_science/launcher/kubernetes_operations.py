@@ -214,7 +214,7 @@ class Operator:
             " bound before its first consumer has none, and then leave --node out of step 3"
             " altogether, since the option takes a node name and an empty one is refused. Then"
             " the claim's directory the sandbox mounts (SUB_PATH), empty for its root: a sandbox"
-            " made by OpenShell 0.1.12 or earlier has none, and the quotes below keep that"
+            " made by OpenShell v0.1.12 or earlier has none, and the quotes below keep that"
             " option's argument in place when it is empty.",
             line([*self.kubectl, "-n", sandbox_ns, "get", "pvc,pods", "-o", "wide"]),
             line([*self.kubectl, "-n", sandbox_ns, "get", "pvc", "CLAIM", "-o", NODE_PATH]),
