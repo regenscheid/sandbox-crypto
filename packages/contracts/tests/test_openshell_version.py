@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""OpenShell's release is named in one place, and nothing else spells it in code."""
+"""OpenShell's releases are named in one place, and nothing else spells them in code."""
 
 from __future__ import annotations
 
@@ -14,12 +14,13 @@ from sandbox_science.contracts import openshell_version
 from sandbox_science.contracts.openshell_version import (
     OPENSHELL_VERSION,
     OPENSHELL_VERSION_OUTPUT,
+    OPENSHELL_VM_VERSION,
     pinned_version,
 )
 
 ROOT = Path(__file__).resolve().parents[3]
 DEFINITION = "packages/contracts/src/sandbox_science/contracts/openshell_version.py"
-STRAY = re.compile(r"(?<![\w.])0\.1\.(?:[357]|1[02])(?![0-9])")
+STRAY = re.compile(r"(?<![\w.])0\.1\.(?:[357]|1[024])(?![0-9])")
 """The releases the code has known: a literal of any, in code, is a pin that the constant
 does not move."""
 ALLOWED = {
@@ -84,33 +85,40 @@ def string_literals(source: str) -> list[tuple[int, str]]:
     )
 
 
-def test_the_constant_is_one_release_number() -> None:
-    assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", OPENSHELL_VERSION)
+def test_each_constant_is_one_release_number() -> None:
     assert f"openshell {OPENSHELL_VERSION}" == OPENSHELL_VERSION_OUTPUT
+    lines = (ROOT / DEFINITION).read_text(encoding="utf-8").splitlines()
+    for release in (OPENSHELL_VERSION, OPENSHELL_VM_VERSION):
+        assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", release)
     # The scripts that cannot import it read this very line (personal_up.sh with sed,
     # mac_local.py with a regular expression).
-    line = f'OPENSHELL_VERSION: Final = "{OPENSHELL_VERSION}"'
-    assert line in (ROOT / DEFINITION).read_text(encoding="utf-8").splitlines()
+    assert f'OPENSHELL_VM_VERSION: Final = "{OPENSHELL_VM_VERSION}"' in lines
     assert openshell_version.__file__ == str(ROOT / DEFINITION)
 
 
+@pytest.mark.parametrize("release", [OPENSHELL_VERSION, OPENSHELL_VM_VERSION])
 @pytest.mark.parametrize(
     ("output", "pinned"),
     [
-        (f"openshell {OPENSHELL_VERSION}", True),
-        (f"openshell {OPENSHELL_VERSION}\n", True),
-        (f"openshell-gateway v{OPENSHELL_VERSION}", True),
-        (f"openshell {OPENSHELL_VERSION}0", False),
-        (f"openshell {OPENSHELL_VERSION}-pre.1", False),
-        (f"openshell {OPENSHELL_VERSION}.1", False),
-        (f"openshell 1{OPENSHELL_VERSION}", False),
+        ("openshell {release}", True),
+        ("openshell {release}\n", True),
+        ("openshell-gateway v{release}", True),
+        ("openshell {release}0", False),
+        ("openshell {release}-pre.1", False),
+        ("openshell {release}.1", False),
+        ("openshell 1{release}", False),
         ("openshell 0.1.3", False),
         ("openshell", False),
         ("", False),
     ],
 )
-def test_only_the_pinned_release_matches(output: str, pinned: bool) -> None:
-    assert pinned_version(output) is pinned
+def test_only_the_release_asked_for_matches(release: str, output: str, pinned: bool) -> None:
+    assert pinned_version(output.format(release=release), release) is pinned
+
+
+def test_one_deployments_release_is_not_the_others() -> None:
+    assert not pinned_version(f"openshell {OPENSHELL_VM_VERSION}", OPENSHELL_VERSION)
+    assert not pinned_version(f"openshell {OPENSHELL_VERSION}", OPENSHELL_VM_VERSION)
 
 
 def test_no_code_spells_the_release_out() -> None:
@@ -137,8 +145,8 @@ def test_no_code_spells_the_release_out() -> None:
             if not line.lstrip().startswith("#") and STRAY.search(line)
         ]
     assert not found, (
-        "OpenShell's release is OPENSHELL_VERSION in contracts/openshell_version.py; "
-        "use it instead of a literal in:\n" + "\n".join(found)
+        "OpenShell's releases are OPENSHELL_VERSION and OPENSHELL_VM_VERSION in "
+        "contracts/openshell_version.py; use one instead of a literal in:\n" + "\n".join(found)
     )
 
 
@@ -151,6 +159,7 @@ def test_the_scan_catches_a_literal() -> None:
     assert STRAY.search("openshell-0.1.5/bin")
     assert STRAY.search("openshell-0.1.10/bin")
     assert STRAY.search("openshell-0.1.12/bin")
+    assert STRAY.search("openshell-0.1.14/bin")
     assert not STRAY.search("0.1.50")
     assert not STRAY.search("0.1.100")
     assert not STRAY.search("0.1.120")
@@ -166,7 +175,7 @@ def test_the_containerfile_and_the_example_config_agree() -> None:
     example = (ROOT / "examples/sandbox-science.toml").read_text(encoding="utf-8")
     installs = re.findall(r"openshell-([0-9.]+)/bin", example)
     assert installs
-    assert set(installs) == {OPENSHELL_VERSION}
+    assert set(installs) == {OPENSHELL_VM_VERSION}
 
 
 DOC_STATEMENT = re.compile(
@@ -178,9 +187,12 @@ DOC_STATEMENT = re.compile(
 )
 """How a page states the release the code needs. A page that reports what a lab measured on
 another release ("OpenShell 0.1.3, VM driver") is history, and is not matched."""
+CLUSTER_PAGES = ("docs/KUBERNETES", "docs/OPENSHELL-EVALUATION.md")
+"""The pages whose statements are about the cluster's release; every other page's are about
+a machine's."""
 
 
-def test_the_docs_that_state_the_required_release_agree_with_the_constant() -> None:
+def test_the_docs_that_state_a_required_release_agree_with_its_constant() -> None:
     names = [
         name
         for name in tracked()
@@ -188,20 +200,20 @@ def test_the_docs_that_state_the_required_release_agree_with_the_constant() -> N
         or name in ("README.md", ".agents/labs/README.md")
     ]
     assert "docs/PERSONAL-BABBAGE.md" in names
-    stated = 0
+    stated = {OPENSHELL_VERSION: 0, OPENSHELL_VM_VERSION: 0}
     wrong: list[str] = []
     for name in names:
+        needed = OPENSHELL_VERSION if name.startswith(CLUSTER_PAGES) else OPENSHELL_VM_VERSION
         lines = (ROOT / name).read_text(encoding="utf-8").splitlines()
         for number, line in enumerate(lines, 1):
             for found in DOC_STATEMENT.finditer(line):
-                stated += 1
+                stated[needed] += 1
                 release = next(group for group in found.groups() if group)
-                if release != OPENSHELL_VERSION:
-                    wrong.append(f"{name}:{number}: says {release}")
-    assert stated >= 5  # the pages that name it are found
-    assert not wrong, (
-        f"these pages state another release than OPENSHELL_VERSION ({OPENSHELL_VERSION}):\n"
-        + "\n".join(wrong)
+                if release != needed:
+                    wrong.append(f"{name}:{number}: says {release}, not {needed}")
+    assert min(stated.values()) >= 3  # the pages that name each are found
+    assert not wrong, "these pages state another release than their deployment's:\n" + "\n".join(
+        wrong
     )
 
 

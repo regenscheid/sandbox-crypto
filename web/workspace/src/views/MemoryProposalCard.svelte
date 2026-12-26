@@ -33,8 +33,9 @@
     Basis: <strong>{basisText(proposal.basis)}</strong>
     {#if proposal.anchors.length > 0}
       · anchors:
-      {#each proposal.anchors as anchor, index (index)}<code>{visible(anchorText(anchor))}</code
-        >{' '}{/each}
+      {#each proposal.anchors as anchor, index (index)}<code>
+          {visible(anchorText(anchor))}
+        </code>{' '}{/each}
     {:else}
       · no anchors
     {/if}
@@ -65,8 +66,10 @@
     type="button"
     class="primary-button"
     disabled={busy || !standing.acceptable}
-    onclick={() => ondecide(true)}>Accept</button
+    onclick={() => ondecide(true)}
   >
+    Accept
+  </button>
   <button type="button" disabled={busy} onclick={() => ondecide(false)}>Decline</button>
 </article>
 

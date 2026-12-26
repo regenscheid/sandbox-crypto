@@ -30,7 +30,11 @@ const DEFINITIONS: ReadonlySet<string> = new Set([
   'renewenvironment',
 ]);
 
-/** Commands that KaTeX runs only when trusted; the renderer never trusts. */
+/**
+ * Commands that KaTeX runs only when trusted; the renderer never trusts. They are also the
+ * ones with an argument in which KaTeX reads `%` as a character rather than a comment: a
+ * link, an image's options, or an HTML command's first argument.
+ */
 const TRUSTED_ONLY: ReadonlySet<string> = new Set([
   'href',
   'url',
@@ -41,10 +45,7 @@ const TRUSTED_ONLY: ReadonlySet<string> = new Set([
   'htmlData',
 ]);
 
-/** Commands whose link KaTeX reads with `%` as a character rather than a comment. */
-const LINK_ARGUMENTS: readonly string[] = ['href', 'url', 'includegraphics'];
-
-// KaTeX's token pattern, from KaTeX 0.18.9's src/Lexer.ts (MIT License, Copyright (c)
+// KaTeX's token pattern, from KaTeX 0.19.1's src/Lexer.ts (MIT License, Copyright (c)
 // 2013-2020 Khan Academy and other contributors), with its two `\verb` alternatives left
 // out: `verbEnd` finds the same `\verb` tokens through an index, in linear time, where the
 // pattern's lazy search takes time quadratic in the number of openers that never close.
@@ -160,15 +161,15 @@ function everyName(tex: string): Set<string> {
 }
 
 /**
- * The names of the commands in `tex`, as KaTeX reads them (`lexedNames`). Only in the link
- * of `\href`, `\url` or `\includegraphics` does KaTeX read a `%` as a character rather
- * than a comment, and which `%` that is depends on how it parses the formula. So in a
- * formula with one of them and a `%`, every name after a backslash counts, however the
- * formula is read: more names, never fewer.
+ * The names of the commands in `tex`, as KaTeX reads them (`lexedNames`). Only in an
+ * argument of a command in `TRUSTED_ONLY` does KaTeX read a `%` as a character rather than
+ * a comment, and which `%` that is depends on how it parses the formula. So in a formula
+ * with one of them and a `%`, every name after a backslash counts, however the formula is
+ * read: more names, never fewer.
  */
 function commandNames(tex: string): Set<string> {
   const names = lexedNames(tex);
-  if (tex.includes('%') && LINK_ARGUMENTS.some((name) => names.has(name))) {
+  if (tex.includes('%') && [...TRUSTED_ONLY].some((name) => names.has(name))) {
     for (const name of everyName(tex)) names.add(name);
   }
   return names;
@@ -177,6 +178,17 @@ function commandNames(tex: string): Set<string> {
 /** The first command in `tex` that defines a macro, or null. */
 export function definesMacros(tex: string): string | null {
   for (const name of commandNames(tex)) if (DEFINITIONS.has(name)) return name;
+  return null;
+}
+
+/**
+ * The first command in `tex` that KaTeX runs only when trusted, or null. No macro of a
+ * document may have one (macros.ts): a formula that uses the macro does not name the
+ * command, so `commandNames` would take a `%` in its argument for a comment, and miss a
+ * definition after it.
+ */
+export function needsTrust(tex: string): string | null {
+  for (const name of commandNames(tex)) if (TRUSTED_ONLY.has(name)) return name;
   return null;
 }
 

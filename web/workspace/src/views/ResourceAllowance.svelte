@@ -88,26 +88,29 @@
     <button
       disabled={busy || !reason.trim() || blocked !== null}
       title={blocked ?? undefined}
-      onclick={() => approve()}>Continue for {extension.label}</button
+      onclick={() => approve()}
     >
-    <button class="subtle" disabled={busy || !reason.trim()} onclick={() => approve('stop')}
-      >Stop the research</button
-    >
+      Continue for {extension.label}
+    </button>
+    <button class="subtle" disabled={busy || !reason.trim()} onclick={() => approve('stop')}>
+      Stop the research
+    </button>
   {:else}
     <p>
       Up to {extension.label}, bounded by project policy. The entire research tree must be idle.
       Approval allows automatic Resume when its other checks pass. Spending limits, worker capacity
       and execution deadlines stay unchanged.
     </p>
-    <label
-      >Reason for continuing<textarea bind:value={reason} maxlength="2000" rows="2"
-      ></textarea></label
-    >
+    <label>
+      Reason for continuing<textarea bind:value={reason} maxlength="2000" rows="2"></textarea>
+    </label>
     <button
       disabled={busy || !reason.trim() || blocked !== null}
       title={blocked ?? undefined}
-      onclick={() => approve()}>Approve {extension.label}</button
+      onclick={() => approve()}
     >
+      Approve {extension.label}
+    </button>
   {/if}
   {#if blocked && !result}<p class="admin-only">{blocked}</p>{/if}
 </div>

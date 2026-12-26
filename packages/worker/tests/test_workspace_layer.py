@@ -289,6 +289,8 @@ def test_a_layer_over_the_images_base_gets_its_identity(layer: tuple[Path, Path,
         "python",
         "running-base",
         "no-marker",
+        "marker-directory",
+        "config-directory",
     ],
 )
 def test_a_layer_pointed_elsewhere_fails_the_layout(
@@ -321,6 +323,14 @@ def test_a_layer_pointed_elsewhere_fails_the_layout(
         (prefix / "bin" / "python").symlink_to(other / "bin" / "python")
     elif failure == "running-base":
         running = str(other)
+    elif failure in ("marker-directory", "config-directory"):
+        # Neither of these stops the layer moving onto a new base: the move writes the marker
+        # through whatever stands there, and leaves settings it cannot read alone. What the
+        # layer says of its base is then unreadable, so the layout holds the environment
+        # instead of letting it run on, as it does for any layer research code has broken.
+        path = marker if failure == "marker-directory" else config
+        path.unlink()
+        (path / "sub").mkdir(parents=True)
     else:  # a virtual environment that is no layer
         marker.unlink()
     assert "error" in workspace_prefix.report(str(alias), running)

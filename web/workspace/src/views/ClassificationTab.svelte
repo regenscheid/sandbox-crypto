@@ -143,11 +143,13 @@
     {@const source = view.source}
     <p class="source">
       {#if source.kind === 'catalog'}
-        In force: checked-in file <code>{visible(source.name ?? view.server)}</code
-        >{#if source.pinned}, pinned {source.pinned}{/if}.
+        In force: checked-in file <code>
+          {visible(source.name ?? view.server)}
+        </code>{#if source.pinned}, pinned {source.pinned}{/if}.
       {:else}
-        In force: project revision <code>{(source.revision ?? '').slice(0, 12)}</code
-        >{#if source.accepted_by}, accepted by {visible(
+        In force: project revision <code>
+          {(source.revision ?? '').slice(0, 12)}
+        </code>{#if source.accepted_by}, accepted by {visible(
             source.accepted_by,
           )}{/if}{#if source.accepted_at}
           at {formatTime(source.accepted_at)}{/if}{#if source.reason}: “{visible(
@@ -159,8 +161,10 @@
         <a
           class="export"
           href={api.classificationExportUrl(projectId, view.server, source.revision)}
-          download>Export YAML</a
+          download
         >
+          Export YAML
+        </a>
       {/if}
     </p>
     <div class="table-scroll">
@@ -184,8 +188,10 @@
                 {#if !tool.mentioned}
                   <div class="unmentioned">
                     Not in the classification: its hints give {tool.effect}{#if tool.escalates}<span
-                        class="pill warn escalates">Escalates</span
-                      >{/if}
+                        class="pill warn escalates"
+                      >
+                        Escalates
+                      </span>{/if}
                   </div>
                 {/if}
               </td>
@@ -196,13 +202,13 @@
                   </div>{:else}<span class="muted">None</span>{/each}
               </td>
               <td>{visible(significantWords(tool.significant)) || '—'}</td>
-              <td
-                ><span class="pill pin {pinTone[tool.pin_state]}">{pinLabel[tool.pin_state]}</span
-                ></td
-              >
+              <td>
+                <span class="pill pin {pinTone[tool.pin_state]}">{pinLabel[tool.pin_state]}</span>
+              </td>
             </tr>
-          {:else}<tr><td colspan="6" class="muted">The classification names no tools.</td></tr
-            >{/each}
+          {:else}<tr>
+              <td colspan="6" class="muted">The classification names no tools.</td>
+            </tr>{/each}
         </tbody>
       </table>
     </div>
@@ -250,19 +256,21 @@
           Re-accepting keeps a changed tool's class, leaves an added tool unclassified until a
           classification names it, and lists a removed one as gone.
         </p>
-        <label class="reason"
-          >Reason for re-accepting (required) <textarea
+        <label class="reason">
+          Reason for re-accepting (required) <textarea
             bind:value={reason}
             maxlength={MAX_REASON}
-            rows="2"></textarea></label
-        >
+            rows="2"></textarea>
+        </label>
         <button
           type="button"
           class="primary-button"
           disabled={saving || blocked !== null}
           title={blocked ?? undefined}
-          onclick={() => void reaccept()}>{saving ? 'Re-accepting…' : 'Re-accept'}</button
+          onclick={() => void reaccept()}
         >
+          {saving ? 'Re-accepting…' : 'Re-accept'}
+        </button>
         {#if blocked}<p class="admin-only">{blocked}</p>{/if}
         {#if problem}<p class="problem" role="alert">{problem}</p>{/if}
         {#if writeError}<ErrorMessage error={writeError} />{/if}
@@ -281,13 +289,14 @@
           disabled={drafting || blocked !== null}
           title={blocked ?? undefined}
           onclick={() => void draftFromHints()}
-          >{drafting ? 'Drafting…' : "Draft from the listing's hints"}</button
         >
-        <span class="muted"
-          >From the latest listing this project's connector reported, with no model: a tool is
+          {drafting ? 'Drafting…' : "Draft from the listing's hints"}
+        </button>
+        <span class="muted">
+          From the latest listing this project's connector reported, with no model: a tool is
           <code>read</code> where its hint says so, else <code>unclassified</code>. It decides
-          nothing until accepted.</span
-        >
+          nothing until accepted.
+        </span>
       </div>
       {#if draftAskError}<ErrorMessage error={draftAskError} />{/if}
       {#if draftError}<ErrorMessage error={draftError} />{/if}

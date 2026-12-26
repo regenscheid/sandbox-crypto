@@ -69,8 +69,10 @@
         <ul class="anchors">
           {#each provenance.anchors as anchor, i (i)}<li>
               {@render link(anchor)}{#if anchor.quote !== null && !provenance.constraint}: “<bdi
-                  class="text">{anchor.quote}</bdi
-                >”{/if}
+                  class="text"
+                >
+                  {anchor.quote}
+                </bdi>”{/if}
             </li>{/each}
         </ul>
       </dd>

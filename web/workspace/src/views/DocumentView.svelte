@@ -20,6 +20,7 @@
   import type { CommentPlace } from '../lib/portal';
   import { macroSet } from '../lib/macros';
   import Markdown from '../lib/Markdown.svelte';
+  import { places } from '../lib/places';
   import { Poller } from '../lib/poller';
   import { documentHref, historyHref, projectHref } from '../lib/router';
   import ErrorMessage from './ErrorMessage.svelte';
@@ -60,7 +61,7 @@
         if (marked !== found) marked.classList.remove('focused');
       if (!found || found.classList.contains('focused')) return found !== null;
       found.classList.add('focused');
-      found.scrollIntoView({ block: 'center' });
+      if (!places.holds(found)) found.scrollIntoView({ block: 'center' });
       return true;
     };
     const watcher = new MutationObserver(() => {
@@ -111,8 +112,11 @@
     };
   });
   let mismatches: Mismatch[] = $state([]);
-  /** Reading or editing, once chosen here; until then, where the page lands. */
-  let chosen = $state<'read' | 'edit' | null>(null);
+  /** Reading or editing, once chosen here; until then, where the page lands. Back and
+   * Forward come back to the one that was left. */
+  const part = untrack(() => `document:${documentId}`);
+  let chosen = $state(places.kept<'read' | 'edit'>(part));
+  $effect(() => places.keep(part, () => chosen));
   const editableNow = $derived(
     found !== null &&
       !found.revision.tombstone &&
@@ -335,12 +339,12 @@
   {@const input = { blocks, macros }}
   {@const editable = !shown.tombstone && found.matched && shown.number === info.head}
   <div class="document-bar">
-    <span class="muted document-meta"
-      >{info.scope === 'project' ? 'Project document' : `Session ${info.session_id} · workbook`} · revision
+    <span class="muted document-meta">
+      {info.scope === 'project' ? 'Project document' : `Session ${info.session_id} · workbook`} · revision
       {shown.number}{shown.number < info.head ? ` of ${info.head}` : ''} · {describeAuthor(
         shown.author,
-      )} at {dayAndTime(shown.created_at)}</span
-    >
+      )} at {dayAndTime(shown.created_at)}
+    </span>
     <div class="document-actions">
       <button
         type="button"
@@ -348,38 +352,49 @@
         onclick={() => {
           setCommentsOpen(true);
           if (!editing && selectedAnchor) commentOnSelection();
-        }}>Comment</button
+        }}
       >
-      {#if editing}<button type="button" onclick={() => (chosen = 'read')}>Reading view</button
-        >{:else if editable}<button
+        Comment
+      </button>
+      {#if editing}<button type="button" onclick={() => (chosen = 'read')}>
+          Reading view
+        </button>{:else if editable}<button
           type="button"
           onclick={() => {
             if (selectedAnchor) editSelectedBlock();
             else edit({ kind: 'source' });
-          }}>Edit</button
-        >{:else if !shown.tombstone && shown.number < info.head}<button
+          }}
+        >
+          Edit
+        </button>{:else if !shown.tombstone && shown.number < info.head}<button
           type="button"
-          onclick={() => edit({ kind: 'revert' })}>Restore…</button
-        >{/if}
+          onclick={() => edit({ kind: 'revert' })}
+        >
+          Restore…
+        </button>{/if}
       <a class="button-link" href={historyHref(projectId, info.document_id)}>History</a>
       <div class="export">
         <button
           type="button"
           aria-haspopup="menu"
           aria-expanded={exportMenu}
-          onclick={() => (exportMenu = !exportMenu)}>Export ▾</button
+          onclick={() => (exportMenu = !exportMenu)}
         >
+          Export ▾
+        </button>
         {#if exportMenu}
           <div class="export-menu" role="menu">
             <a
               role="menuitem"
               href={`/api/v0/projects/${encodeURIComponent(projectId)}/documents/${encodeURIComponent(info.document_id)}/source?revision=${shown.number}`}
               download
-              onclick={() => (exportMenu = false)}>Markdown <small>the stored source</small></a
+              onclick={() => (exportMenu = false)}
             >
-            <span role="menuitem" aria-disabled="true" class="muted"
-              >PDF or LaTeX <small>not built yet</small></span
-            >
+              Markdown <small>the stored source</small>
+            </a>
+            <span role="menuitem" aria-disabled="true" class="muted">
+              PDF or LaTeX <small>not built yet</small>
+            </span>
           </div>
         {/if}
       </div>
@@ -390,13 +405,15 @@
             aria-label="More actions"
             aria-haspopup="menu"
             aria-expanded={moreMenu}
-            onclick={() => (moreMenu = !moreMenu)}>⋯</button
+            onclick={() => (moreMenu = !moreMenu)}
           >
+            ⋯
+          </button>
           {#if moreMenu}
             <div class="export-menu" role="menu">
-              <button type="button" role="menuitem" onclick={() => edit({ kind: 'promote' })}
-                >Move to project… <small>share it beyond this session</small></button
-              >
+              <button type="button" role="menuitem" onclick={() => edit({ kind: 'promote' })}>
+                Move to project… <small>share it beyond this session</small>
+              </button>
             </div>
           {/if}
         </div>
@@ -407,13 +424,13 @@
   {#await suggestions then waiting}
     {#if waiting.length && shown.number === info.head}
       <div class="suggestion-banner" role="status">
-        <span
-          >The research agent suggests {waiting.length}
-          {waiting.length === 1 ? 'change' : 'changes'} to this document.</span
-        >
-        <button type="button" onclick={() => (reviewing = !reviewing)}
-          >{reviewing ? 'Hide' : 'Review'}</button
-        >
+        <span>
+          The research agent suggests {waiting.length}
+          {waiting.length === 1 ? 'change' : 'changes'} to this document.
+        </span>
+        <button type="button" onclick={() => (reviewing = !reviewing)}>
+          {reviewing ? 'Hide' : 'Review'}
+        </button>
       </div>
       {#if reviewing}
         <div class="suggestion-review">
@@ -439,8 +456,10 @@
       A newer revision is available. Your unsaved draft will be kept. <button
         onclick={() => {
           refresh += 1;
-        }}>Read latest revision</button
+        }}
       >
+        Read latest revision
+      </button>
     </p>
   {/if}
   <details class="document-details">
@@ -520,9 +539,9 @@
                 {#each shown.warnings as warning, index (index)}
                   <li>
                     <code>{warning.kind}</code>
-                    {#if warning.block}<span class="muted"
-                        >in {warning.block}{warning.math ? `, ${warning.math}` : ''}</span
-                      >{/if}:
+                    {#if warning.block}<span class="muted">
+                        in {warning.block}{warning.math ? `, ${warning.math}` : ''}
+                      </span>{/if}:
                     {warning.message}
                   </li>
                 {/each}
@@ -576,14 +595,16 @@
                     style:top={`${toolbarAt.top}px`}
                     style:left={`${toolbarAt.left}px`}
                   >
-                    <button type="button" class="primary" onclick={() => commentOnSelection()}
-                      >Comment</button
-                    ><button type="button" onclick={() => void askTheAgent(read)}
-                      >Ask the agent</button
-                    ><button type="button" onclick={editSelectedBlock}>Edit</button><button
+                    <button type="button" class="primary" onclick={() => commentOnSelection()}>
+                      Comment
+                    </button><button type="button" onclick={() => void askTheAgent(read)}>
+                      Ask the agent
+                    </button><button type="button" onclick={editSelectedBlock}>Edit</button><button
                       type="button"
-                      onclick={() => void copySelection()}>{copied ? 'Copied' : 'Copy'}</button
+                      onclick={() => void copySelection()}
                     >
+                      {copied ? 'Copied' : 'Copy'}
+                    </button>
                   </div>
                 {/if}
                 <article class="document" use:focusBlock={known} use:watchSelection={found}>
@@ -608,8 +629,10 @@
           class="comments-rail"
           aria-label="Show comments"
           title="Show comments"
-          onclick={() => setCommentsOpen(true)}>« Comments</button
+          onclick={() => setCommentsOpen(true)}
         >
+          « Comments
+        </button>
       {/if}
       <aside class="document-inspector" hidden={!commentsOpen} aria-label="Document comments">
         {#key `${info.document_id}:${shown.number}`}

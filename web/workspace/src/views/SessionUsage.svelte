@@ -139,9 +139,9 @@
       </p>
     {/each}
     <p class="muted">
-      The project's figures for a recent window are on the <a href={usageHref(projectId)}
-        >project's Usage page</a
-      >.
+      The project's figures for a recent window are on the <a href={usageHref(projectId)}>
+        project's Usage page
+      </a>.
     </p>
 
     <h2>Agents</h2>
@@ -157,8 +157,10 @@
             type="button"
             aria-pressed={order === value}
             class:active={order === value}
-            onclick={() => (order = value)}>{label}</button
+            onclick={() => (order = value)}
           >
+            {label}
+          </button>
         {/each}
       </div>
       <ul class="agents">
@@ -172,9 +174,9 @@
           >
             <div class="agent-head">
               <strong class="agent-title">{agentTitle(agent)}</strong>
-              {#if agent.state}<span class="muted state"
-                  >{agent.state}{agent.reason ? `, ${visible(agent.reason)}` : ''}</span
-                >{/if}
+              {#if agent.state}<span class="muted state">
+                  {agent.state}{agent.reason ? `, ${visible(agent.reason)}` : ''}
+                </span>{/if}
             </div>
             <p class="agent-spend">
               {spendText(agent.cost, agent.unpriced)} · {agent.tokens.toLocaleString()} tokens ·
@@ -186,9 +188,9 @@
                 {#each agent.caps as cap (cap.resource)}
                   <li class="cap" data-state={capState(cap)}>
                     <span class="cap-name">{CAP_NAMES[cap.resource]}</span>
-                    <span class="bar" aria-hidden="true"
-                      ><span class="fill" style:width={`${capShare(cap)}%`}></span></span
-                    >
+                    <span class="bar" aria-hidden="true">
+                      <span class="fill" style:width={`${capShare(cap)}%`}></span>
+                    </span>
                     <span class="cap-text">{capText(cap)}</span>
                   </li>
                 {/each}
@@ -196,10 +198,9 @@
             {/if}
             {#if agent.lines.length}
               <table class="lines">
-                <thead
-                  ><tr><th>Role</th><th>Model</th><th>Cost</th><th>Tokens</th><th>Calls</th></tr
-                  ></thead
-                >
+                <thead>
+                  <tr><th>Role</th><th>Model</th><th>Cost</th><th>Tokens</th><th>Calls</th></tr>
+                </thead>
                 <tbody>
                   {#each agent.lines as line (`${line.role}/${line.model}`)}
                     <tr class="line">
@@ -262,9 +263,9 @@
           <li class="check-in" data-resource={item.resource}>
             <div>
               <strong>{checkInReason(item)}</strong>
-              <span class="muted"
-                >· {formatTime(new Date(item.created_at * 1000).toISOString())}</span
-              >
+              <span class="muted">
+                · {formatTime(new Date(item.created_at * 1000).toISOString())}
+              </span>
             </div>
             <div class="muted">{visible(item.task || 'Research branch')}</div>
             <div>{checkInUse(item)}</div>
@@ -276,15 +277,17 @@
                 {visible(item.decision.request.reason)}{/if}
             </div>
             {#if item.checkpoint_message_id}<a
-                href={messageHref(projectId, item.checkpoint_message_id)}>Read checkpoint</a
-              >{/if}
+                href={messageHref(projectId, item.checkpoint_message_id)}
+              >
+                Read checkpoint
+              </a>{/if}
           </li>
         {/each}
       </ul>
       {#if olderError}<ErrorMessage error={olderError} />{/if}
-      {#if more}<button type="button" disabled={loadingOlder} onclick={loadOlder}
-          >Older check-ins</button
-        >{/if}
+      {#if more}<button type="button" disabled={loadingOlder} onclick={loadOlder}>
+          Older check-ins
+        </button>{/if}
     {/if}
   {/if}
 </section>

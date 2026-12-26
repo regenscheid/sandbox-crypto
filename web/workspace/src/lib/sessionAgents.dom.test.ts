@@ -5,13 +5,15 @@ import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, expect, it, vi } from 'vitest';
 import SessionAgents from '../views/SessionAgents.svelte';
 import SessionContext from '../views/SessionContext.svelte';
-import type { TreeRun } from './api-types';
+import type { Delegation, TreeRun } from './api-types';
+import { places } from './places';
 
 const mounted: ReturnType<typeof mount>[] = [];
 afterEach(() => {
   for (const component of mounted.splice(0)) unmount(component);
   document.body.innerHTML = '';
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 const run = (name: string, state: TreeRun['state']): TreeRun => ({
@@ -58,6 +60,48 @@ it('offers each agent its context management, read for that run', async () => {
   buttons[0]!.click();
   await new Promise((resolve) => setTimeout(resolve, 0));
   expect(String(fetch.mock.calls[0]?.[0])).toContain('/sessions/s1/runs/run-2');
+});
+
+it.each([
+  ['into view that a link names', false],
+  ['not into view when the user comes back to where they left it', true],
+])('brings the agent %s', async (_, back) => {
+  const scrolled = vi.spyOn(Element.prototype, 'scrollIntoView').mockImplementation(() => {});
+  vi.spyOn(places, 'holds').mockReturnValue(back);
+  const target = document.createElement('div');
+  document.body.append(target);
+  const delegation = {
+    delegation_id: 'del-1',
+    run: 'child',
+    kind: 'task',
+    brief: { goal: 'Check the estimate.' },
+    started_at: '2026-10-21T18:00:00Z',
+    ended: null,
+    results: 0,
+    errors: [],
+    models: [],
+  } as Partial<Delegation> as Delegation;
+  mounted.push(
+    mount(SessionAgents, {
+      target,
+      props: {
+        projectId: 'p1',
+        sessionId: 's1',
+        focus: 'del-1',
+        tree: {
+          runs: [{ ...run('child', 'running'), role: 'delegated', delegation: 'del-1' }],
+          delegations: [delegation],
+          delegations_total: 1,
+          earlier: [],
+          handovers: [],
+        },
+      },
+    }),
+  );
+  flushSync();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(target.querySelector('.agent-selected')).not.toBeNull();
+  expect(scrolled).toHaveBeenCalledTimes(back ? 0 : 1);
 });
 
 it('puts the research agent first in the Context tab, one click from its context', async () => {

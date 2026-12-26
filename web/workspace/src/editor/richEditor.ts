@@ -24,6 +24,7 @@
  */
 import {
   Editor,
+  commandsCtx,
   defaultValueCtx,
   editorStateOptionsCtx,
   editorViewCtx,
@@ -69,7 +70,7 @@ import {
   tableSchema,
 } from '@milkdown/preset-gfm';
 import { InputRule } from '@milkdown/prose/inputrules';
-import { Fragment, type Node as ProseNode } from '@milkdown/prose/model';
+import { Fragment, type Attrs, type Node as ProseNode } from '@milkdown/prose/model';
 import {
   EditorState,
   NodeSelection,
@@ -93,7 +94,7 @@ import type { Processor } from 'unified';
 import type { MacroSet } from '../lib/macros';
 import { renderFormulaAlone, whenMathTime } from '../lib/markdown';
 import { MAX_RICH_SOURCE, type FormatName } from '../lib/richDraft';
-import { readDialect, type Dialect } from './dialect';
+import { tryReadDialect, type Dialect } from './dialect';
 import {
   dialectFromMarkdown,
   dialectSyntax,
@@ -624,42 +625,37 @@ function solid(node: ProseNode): ProseNode {
   return node.copy(Fragment.fromArray(kept));
 }
 
+/** Attributes without which of Markdown's markers a list or a mark is written with. */
+const unmarked = ({ marker, delimiter, ...attrs }: Attrs): Attrs => attrs;
+
 /**
- * A document without the spaces Markdown does not keep: those that end a block or a
- * line of one, and those that begin the next line. Typing puts one there before the
- * word that follows it, and the source that holds it reads without it.
+ * A document as Markdown is read, to compare it with another. Left out is what Markdown
+ * does not keep, or can write in more ways than one: the spaces that end a block or a line
+ * of one, and those that begin the next line (typing puts one there before the word that
+ * follows it, and the source that holds it reads without it), and the markers of lists
+ * and marks, such as `-` or `*` for a list.
  */
-function unpadded(node: ProseNode): ProseNode {
+function asRead(node: ProseNode): ProseNode {
   if (node.isLeaf || node.type.spec.code) return node;
-  if (!node.isTextblock) {
-    const children: ProseNode[] = [];
-    let changed = false;
-    node.forEach((child) => {
-      const next = unpadded(child);
-      if (next !== child) changed = true;
-      children.push(next);
-    });
-    return changed ? node.copy(Fragment.fromArray(children)) : node;
-  }
   const soft = (item: ProseNode | null) => item?.type.name === 'hardbreak' && item.attrs.isInline;
   const kept: ProseNode[] = [];
-  let changed = false;
   node.forEach((child, _offset, index) => {
+    if (!node.isTextblock) {
+      kept.push(asRead(child));
+      return;
+    }
+    const marks = child.marks.map((mark) => mark.type.create(unmarked(mark.attrs)));
     if (!child.isText) {
-      kept.push(child);
+      kept.push(child.mark(marks));
       return;
     }
     let text = child.text ?? '';
     if (index === 0 || soft(node.child(index - 1))) text = text.replace(/^[ \t]+/, '');
     if (index === node.childCount - 1 || soft(node.child(index + 1)))
       text = text.replace(/[ \t]+$/, '');
-    if (text === child.text) kept.push(child);
-    else {
-      changed = true;
-      if (text) kept.push(child.type.schema.text(text, child.marks));
-    }
+    if (text) kept.push(child.type.schema.text(text, marks));
   });
-  return changed ? node.copy(Fragment.fromArray(kept)) : node;
+  return node.type.create(unmarked(node.attrs), kept);
 }
 
 /** A chart below its text: drawn once for the same text in the same place among charts. */
@@ -746,6 +742,10 @@ function formulaAt(view: EditorView, at?: number): { node: ProseNode; position: 
 /** The longest that typing goes on unchecked. */
 const SETTLE_WITHIN = 2000;
 
+/** Why the Rich view has no reading of a text to show it by. */
+const UNREAD = (why: string | null): string =>
+  why === null ? 'this document was not read' : `this document could not be read (${why})`;
+
 /** Open the Rich view on `initial` in `root`. */
 export async function createRichEditor(
   root: HTMLElement,
@@ -758,7 +758,15 @@ export async function createRichEditor(
   /** The view and what it keeps of the document are set up: it may be decorated. */
   let standing = false;
   let editable = true;
-  const reading: Reading = { dialect: null };
+  const reading: Reading = { dialect: null, unread: null };
+
+  // The Rich view shows a document by the renderer's reading of it (dialect.ts), so a text
+  // that reading cannot be had of has no view here, and the Source view stands in: this
+  // document's current revision lands in the editor, and the renderer shows such a text as
+  // written rather than stopping the page (markdown.ts). Read before the view is built,
+  // since an error thrown while Milkdown builds it leaves `create` pending for good.
+  const first = tryReadDialect(initial);
+  if (first.dialect === null) throw new Error(UNREAD(first.unread));
 
   // The renderer's own reading of each text goes before the parse that takes it.
   const dialect = $remark(
@@ -784,7 +792,13 @@ export async function createRichEditor(
         const parse = this.parser;
         if (parse === undefined) throw new Error('the Markdown parser is not set up');
         this.parser = (document, file) => {
-          reading.dialect = readDialect(document);
+          // Never throws: an error raised while Milkdown builds or updates the view leaves
+          // it half made. `read` below stops instead, with the reason, and the caller shows
+          // the Source view. The first text was read above, and reading one is pure, so the
+          // parse the view is built from takes that reading rather than making it again.
+          const got = document === initial ? first : tryReadDialect(document);
+          reading.dialect = got.dialect;
+          reading.unread = got.unread;
           return parse(document, file);
         };
       },
@@ -903,6 +917,15 @@ export async function createRichEditor(
   const remark = editor.ctx.get(remarkCtx);
   const serialize = editor.ctx.get(serializerCtx);
 
+  // Code is made of a selection. With a caret the preset's command makes code of the next
+  // letter typed, and of no more: text put after code is not code.
+  const commands = editor.ctx.get(commandsCtx);
+  const toggleCode = commands.get(toggleInlineCodeCommand.key);
+  commands.create(
+    toggleInlineCodeCommand.key,
+    () => (state, run) => !state.selection.empty && toggleCode()(state, run),
+  );
+
   /** The last few texts read: a check reads the text before an edit, and the one after. */
   const reads = new Map<string, Read>();
   function read(text: string): Read {
@@ -911,7 +934,7 @@ export async function createRichEditor(
       reads.delete(text);
     } else {
       const tree = remark.parse(text) as Root;
-      if (reading.dialect === null) throw new Error('the document was not read');
+      if (reading.dialect === null) throw new Error(UNREAD(reading.unread));
       // The tree as parsed keeps each character's place; the preset's own passes, which
       // rewrite it, run on a copy.
       const shown = remark.runSync(structuredClone(tree), text) as MarkdownNode;
@@ -929,6 +952,11 @@ export async function createRichEditor(
   function serialized(doc: ProseNode): string {
     let text = spelled.get(doc);
     if (text === undefined) {
+      // The preset parses each block with marks again as it writes it, to choose their
+      // markers, and not through `this.parser` above: it would look for formulas where
+      // the text read last has them.
+      reading.dialect = null;
+      reading.unread = null;
       text = serialize(solid(doc));
       spelled.set(doc, text);
     }
@@ -943,9 +971,9 @@ export async function createRichEditor(
   function readsAs(text: string, doc: ProseNode): boolean {
     const got = read(text).doc;
     const held = solid(doc);
-    if (got.eq(held) || unpadded(got).eq(unpadded(held))) return true;
+    if (got.eq(held) || asRead(got).eq(asRead(held))) return true;
     const own = serialized(doc);
-    return text === own || got.eq(read(own).doc);
+    return text === own || asRead(got).eq(asRead(read(own).doc));
   }
 
   let settled: Settled = { doc: view.state.doc, source, map: null };

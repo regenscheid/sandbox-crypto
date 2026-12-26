@@ -73,18 +73,19 @@
     <p class="muted">Issues, claims, results and decisions recorded by this project.</p>
   </div>
   <div class="ledger-mode" role="group" aria-label="Ledger view">
-    <button type="button" aria-pressed={mode === 'list'} onclick={() => (mode = 'list')}
-      >List</button
-    >
-    <button type="button" aria-pressed={mode === 'board'} onclick={() => (mode = 'board')}
-      >Board</button
-    >
+    <button type="button" aria-pressed={mode === 'list'} onclick={() => (mode = 'list')}>
+      List
+    </button>
+    <button type="button" aria-pressed={mode === 'board'} onclick={() => (mode = 'board')}>
+      Board
+    </button>
   </div>
 </div>
 
 <div class="ledger-links">
-  {#if recentSession}<a href={sessionHref(projectId, recentSession)}>Return to {recentSession}</a
-    >{/if}
+  {#if recentSession}<a href={sessionHref(projectId, recentSession)}>
+      Return to {recentSession}
+    </a>{/if}
   <a href={issuesHref(projectId)}>Issue list</a>
   <a href={frontierHref(projectId)}>Research frontier</a>
 </div>
@@ -93,8 +94,9 @@
   <label>
     Entry type
     <select value={type} onchange={(event) => chooseType(event.currentTarget.value as EntryType)}>
-      {#each ENTRY_TYPES as option (option)}<option value={option}>{TYPE_NAMES[option]}</option
-        >{/each}
+      {#each ENTRY_TYPES as option (option)}<option value={option}>
+          {TYPE_NAMES[option]}
+        </option>{/each}
     </select>
   </label>
   {#if mode === 'list'}
@@ -118,14 +120,14 @@
   <fieldset class="ledger-board-statuses">
     <legend>Statuses shown</legend>
     {#each STATUSES[type] as item (item)}
-      <label
-        ><input
+      <label>
+        <input
           type="checkbox"
           checked={!hidden[`${type}/${item}`]}
           onchange={(event) => (hidden[`${type}/${item}`] = !event.currentTarget.checked)}
         />
-        {statusText(item)}</label
-      >
+        {statusText(item)}
+      </label>
     {/each}
   </fieldset>
   <div class="board">

@@ -53,17 +53,17 @@
     inherited document/comment contexts.
   </p>
   {#await loading}<p>Loading macros…</p>{:then}
-    <label
-      >Macro definitions as JSON<textarea
+    <label>
+      Macro definitions as JSON<textarea
         aria-label="Project macro definitions"
         rows="7"
         maxlength="16384"
-        bind:value={draft.text}></textarea></label
-    >
+        bind:value={draft.text}></textarea>
+    </label>
     <p>Based on project macro revision {draft.expected}. Current revision {head}.</p>
-    {#if draft.expected !== head}<button onclick={() => (draft.expected = head)}
-        >Use current macro revision</button
-      >
+    {#if draft.expected !== head}<button onclick={() => (draft.expected = head)}>
+        Use current macro revision
+      </button>
       <p>Your definitions are retained; review them before saving.</p>{/if}
     <button disabled={saving.busy} onclick={save}>Save project macros</button>
     {#if status}<p role="status">{status}</p>{/if}

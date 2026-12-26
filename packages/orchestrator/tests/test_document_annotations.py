@@ -930,6 +930,45 @@ def test_comment_times_come_from_the_injected_clock(store: DocumentStore) -> Non
     assert [entry["created_at"] for entry in thread["entries"]] == [1234.5]
 
 
+@pytest.mark.parametrize(
+    "shape",
+    [
+        pytest.param("> | a |{end}> | - |{end}>", id="a-table-in-a-quote"),
+        pytest.param("See A.{end}- first{end}- second", id="a-list-under-a-line"),
+        pytest.param("# H{end}> q", id="a-quote-under-a-heading"),
+        pytest.param("Note.{end}{end}More.", id="two-paragraphs"),
+        pytest.param("> q{end}> >", id="an-empty-quote-line-in-a-quote"),
+        pytest.param("a{end}```{end}x{end}```", id="a-fence"),
+    ],
+)
+@pytest.mark.parametrize("end", ["\n", "\r\n", "\r"], ids=["lf", "crlf", "cr"])
+def test_a_comment_whose_lines_end_in_carriage_returns_is_kept(
+    store: DocumentStore, end: str, shape: str
+) -> None:
+    """A comment keeps the line ends it was sent, carriage returns among them, and is
+    parsed with them read as line ends, where a document's text has line feeds made for it
+    first. A body of lone carriage returns with a block after its first line answered an
+    internal error (``IndexError`` out of the blocks' builder)."""
+    annotations = Annotations(store)
+    body = shape.format(end=end)
+    made = annotations.change(
+        "p",
+        "ff",
+        {
+            "action": "create",
+            "anchor": {"revision": 1, "block": "b2"},
+            "body": body,
+            "operation_id": f"returns-{len(end)}-{abs(hash(shape))}",
+        },
+        USER,
+    )
+    thread = annotations.read_thread("p", "ff", made["thread_id"])
+    assert [entry["body"] for entry in thread["entries"]] == [body]
+    # The body parsed, so its blocks have identities; a body whose parse was refused is
+    # kept with "held" and the reason instead.
+    assert "held" not in thread["entries"][0]["body_source"]
+
+
 DELEGATED = Author(kind="agent", session_id="a", run_id="run-d", role="delegated", model="m")
 
 

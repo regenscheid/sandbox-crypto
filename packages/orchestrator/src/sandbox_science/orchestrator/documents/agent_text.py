@@ -111,12 +111,27 @@ def _selects_emoji(text: str, index: int) -> bool:
 
 def hidden_characters(text: str) -> list[tuple[int, str]]:
     """Each hidden character's position, in characters from 0, and code point
-    (``U+202E``)."""
+    (``U+202E``). Each character that occurs is looked up once, however often it does."""
+    codes = {char: _code(char) for char in set(text) if is_hidden(char)}
     return [
-        (index, _code(char))
+        (index, codes[char])
         for index, char in enumerate(text)
-        if is_hidden(char) and not (char == _SELECTOR and _selects_emoji(text, index))
+        if char in codes and not (char == _SELECTOR and _selects_emoji(text, index))
     ]
+
+
+def hidden_count(text: str) -> int:
+    """How many characters of ``text`` are hidden, counted without their positions, which
+    a text of nothing else would build one tuple each for (``hidden_characters``). Only a
+    variation selector needs its place, which says whether it selects an emoji."""
+    marks = {char for char in set(text) if is_hidden(char)}
+    counted = sum(text.count(char) for char in marks if char != _SELECTOR)
+    if _SELECTOR in marks:
+        at = text.find(_SELECTOR)
+        while at >= 0:
+            counted += not _selects_emoji(text, at)
+            at = text.find(_SELECTOR, at + 1)
+    return counted
 
 
 def hidden_references(text: str) -> list[tuple[int, str, str]]:

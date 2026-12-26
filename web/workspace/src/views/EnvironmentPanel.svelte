@@ -282,17 +282,17 @@
   {#if choices.length === 0}
     <p role="status">No complete canonical environment selection is available.</p>
   {:else if selected}
-    <label
-      >Environment
+    <label>
+      Environment
       <select
         value={selected.scope.environmentId}
         onchange={(e) => environment(e.currentTarget.value)}
         disabled={signedOut}
       >
         {#each choices as choice (choice.scope.environmentId)}
-          <option value={choice.scope.environmentId}
-            >{choice.shared ? 'Shared project' : 'Dedicated'} · {choice.scope.environmentId}</option
-          >
+          <option value={choice.scope.environmentId}>
+            {choice.shared ? 'Shared project' : 'Dedicated'} · {choice.scope.environmentId}
+          </option>
         {/each}
       </select>
     </label>
@@ -321,14 +321,14 @@
       </p>
       <div class="status-grid">
         <div>
-          <span class="muted">Package admission</span><strong
-            >{overview.gate.recorded ? overview.gate.mode : 'not recorded'}</strong
-          >
+          <span class="muted">Package admission</span><strong>
+            {overview.gate.recorded ? overview.gate.mode : 'not recorded'}
+          </strong>
         </div>
         <div>
-          <span class="muted">Package revision</span><strong
-            >{overview.current_revision ?? 'unknown'}</strong
-          >
+          <span class="muted">Package revision</span><strong>
+            {overview.current_revision ?? 'unknown'}
+          </strong>
         </div>
         <div><span class="muted">VM state</span><strong>not observed</strong></div>
         <div>
@@ -357,51 +357,56 @@
         <button
           disabled={busy || signedOut}
           onclick={() => select({ kind: 'history', after: -1, target: null })}
-          >Revision history</button
         >
+          Revision history
+        </button>
       </div>
       {#if overview.queue_total === 0}<p>
           No pending provisioning operations were recorded.
         </p>{:else}
         <div class="table-scroll">
           <table>
-            <thead
-              ><tr
-                ><th>Operation</th><th>Session</th><th>Stage / state</th><th>Outcome</th><th
-                  >Recorded details</th
-                ></tr
-              ></thead
-            >
-            <tbody
-              >{#each overview.operations as item (item.provision_id)}
-                <tr
-                  ><td><code>{item.provision_id}</code><br /><small>record {item.seq}</small></td
-                  ><td>{item.session_id}</td>
-                  <td>{item.stage ?? 'not recorded'} / {item.state}</td><td
-                    >{item.outcome ?? 'not finished'}{#if item.reason}<br /><small
-                        >{item.reason}</small
-                      >{/if}</td
-                  >
-                  <td
-                    ><button
+            <thead>
+              <tr>
+                <th>Operation</th><th>Session</th><th>Stage / state</th><th>Outcome</th><th>
+                  Recorded details
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each overview.operations as item (item.provision_id)}
+                <tr>
+                  <td>
+                    <code>{item.provision_id}</code><br /><small>record {item.seq}</small>
+                  </td><td>{item.session_id}</td>
+                  <td>{item.stage ?? 'not recorded'} / {item.state}</td><td>
+                    {item.outcome ?? 'not finished'}{#if item.reason}<br /><small>
+                        {item.reason}
+                      </small>{/if}
+                  </td>
+                  <td>
+                    <button
                       disabled={busy || signedOut}
-                      onclick={() => select({ kind: 'operation', operation: item })}>Request</button
+                      onclick={() => select({ kind: 'operation', operation: item })}
                     >
+                      Request
+                    </button>
                     <button
                       disabled={busy || signedOut}
                       onclick={() => select({ kind: 'files', operation: item, offset: 0 })}
-                      >{item.files_total} resolved files</button
                     >
+                      {item.files_total} resolved files
+                    </button>
                     {#if item.permission_request}<p>
                         Permission request {item.permission_request}{item.state ===
                         'awaiting_permission'
                           ? '; waiting for an operator answer.'
                           : '; recorded reference, current decision not shown.'}
                       </p>{/if}
-                  </td></tr
-                >
-              {/each}</tbody
-            >
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
           </table>
         </div>
       {/if}
@@ -414,25 +419,28 @@
       </p>
       <div class="status-grid">
         <div>
-          <span>Before</span><strong
-            >{pairInScope && before ? `Revision ${before.revision}` : 'Choose from history'}</strong
-          >{#if pairInScope && before}<code class="digest">{before.record_sha256}</code>{/if}
+          <span>Before</span><strong>
+            {pairInScope && before ? `Revision ${before.revision}` : 'Choose from history'}
+          </strong>{#if pairInScope && before}<code class="digest">
+              {before.record_sha256}
+            </code>{/if}
         </div>
         <div>
-          <span>After</span><strong
-            >{pairInScope && after ? `Revision ${after.revision}` : 'Choose from history'}</strong
-          >{#if pairInScope && after}<code class="digest">{after.record_sha256}</code>{/if}
+          <span>After</span><strong>
+            {pairInScope && after ? `Revision ${after.revision}` : 'Choose from history'}
+          </strong>{#if pairInScope && after}<code class="digest">{after.record_sha256}</code>{/if}
         </div>
       </div>
       <div class="page-controls">
         <button
           disabled={busy || signedOut}
           onclick={() => select({ kind: 'history', after: -1, target: null })}
-          >Choose revisions</button
         >
-        <button disabled={busy || signedOut || !pairInScope || !before || !after} onclick={compare}
-          >Compare selected lockfiles</button
-        >
+          Choose revisions
+        </button>
+        <button disabled={busy || signedOut || !pairInScope || !before || !after} onclick={compare}>
+          Compare selected lockfiles
+        </button>
       </div>
     </section>
     {#if selection}
@@ -442,15 +450,17 @@
           <button
             onclick={() => {
               selection = null;
-            }}>Close detail</button
+            }}
           >
+            Close detail
+          </button>
         </div>
         {#if phaseLabel(detail.phase)}<p role="status">{phaseLabel(detail.phase)}</p>{/if}
         {#if selectionAdvanced}<p>
-            <strong
-              >The operation advanced or left the pending queue. This selected record is historical;
-              choose a current queue entry to read a new sequence.</strong
-            >
+            <strong>
+              The operation advanced or left the pending queue. This selected record is historical;
+              choose a current queue entry to read a new sequence.
+            </strong>
           </p>{/if}
         {#if selectedData && detail.phase !== 'observed'}<p>
             <strong>Previous selected record; current contents are unknown.</strong>
@@ -517,9 +527,9 @@
                 offset: 0,
                 ...(selection?.kind === 'retained_operation' ? { retained: true as const } : {}),
               })}
-            >{operation.summary.files_total} resolved files at sequence {operation.summary
-              .seq}</button
           >
+            {operation.summary.files_total} resolved files at sequence {operation.summary.seq}
+          </button>
           <!-- .record-text is pre-wrap: these paragraphs stay short enough that the
                formatter adds no whitespace inside them. -->
 
@@ -552,8 +562,10 @@
               <h5>
                 {file.name}
                 {file.version} <small>({file.ecosystem})</small>{#if file.agpl}<span
-                    class="license-flag">AGPL flagged</span
-                  >{/if}
+                    class="license-flag"
+                  >
+                    AGPL flagged
+                  </span>{/if}
               </h5>
               <p>
                 Declared license: <strong>{file.license ?? 'unknown'}</strong>; policy action: {file.action}{file.rule
@@ -582,15 +594,19 @@
                 onclick={() => {
                   if (selection?.kind === 'files')
                     select({ ...selection, offset: Math.max(0, files.offset - 8) });
-                }}>Previous files</button
+                }}
               >
+                Previous files
+              </button>
               <button
                 disabled={busy || signedOut || selectionAdvanced || files.next_offset === null}
                 onclick={() => {
                   if (selection?.kind === 'files' && files.next_offset !== null)
                     select({ ...selection, offset: files.next_offset });
-                }}>Next files</button
+                }}
               >
+                Next files
+              </button>
             </div>
           {/if}
         {:else if history}
@@ -609,58 +625,65 @@
             </p>{:else}
             <div class="table-scroll">
               <table>
-                <thead
-                  ><tr
-                    ><th>Revision</th><th>Change</th><th>Lockfile</th><th>Probes</th><th>Compare</th
-                    ></tr
-                  ></thead
-                ><tbody>
-                  {#each history.revisions as item (item.revision)}<tr
-                      ><td>{item.revision}<br /><small>{formatTime(item.recorded_at)}</small></td
-                      ><td
-                        >{item.managed === null
+                <thead>
+                  <tr>
+                    <th>Revision</th><th>Change</th><th>Lockfile</th><th>Probes</th><th>Compare</th>
+                  </tr>
+                </thead><tbody>
+                  {#each history.revisions as item (item.revision)}<tr>
+                      <td>
+                        {item.revision}<br /><small>{formatTime(item.recorded_at)}</small>
+                      </td><td>
+                        {item.managed === null
                           ? 'origin unknown'
                           : item.managed
                             ? 'managed'
-                            : 'unmanaged'}<br /><small
-                          >{item.operation ??
-                            item.changed_by ??
-                            'no producing operation recorded'}</small
-                        ></td
-                      >
-                      <td
-                        >{item.lockfile
+                            : 'unmanaged'}<br /><small>
+                          {item.operation ?? item.changed_by ?? 'no producing operation recorded'}
+                        </small>
+                      </td>
+                      <td>
+                        {item.lockfile
                           ? `${item.lockfile.conda_packages} Conda / ${item.lockfile.pip_distributions} pip`
-                          : 'unavailable'}{#if item.lockfile}<br /><code class="digest"
-                            >{item.lockfile.sha256}</code
-                          >{/if}<br /><button
+                          : 'unavailable'}{#if item.lockfile}<br /><code class="digest">
+                            {item.lockfile.sha256}
+                          </code>{/if}<br /><button
                           disabled={busy || signedOut}
-                          onclick={() => loadPackages(item)}>Recorded packages and licenses</button
-                        ></td
-                      >
-                      <td
-                        ><button
+                          onclick={() => loadPackages(item)}
+                        >
+                          Recorded packages and licenses
+                        </button>
+                      </td>
+                      <td>
+                        <button
                           disabled={busy || signedOut}
                           onclick={() => select({ kind: 'probes', revision: item, offset: 0 })}
-                          >{item.probes_total} probe records</button
-                        >{#if item.operation}<br /><button
+                        >
+                          {item.probes_total} probe records
+                        </button>{#if item.operation}<br /><button
                             disabled={busy || signedOut}
                             onclick={() => {
                               if (item.operation)
                                 select({ kind: 'retained_operation', provisionId: item.operation });
-                            }}>Load current retained operation</button
-                          >{/if}</td
-                      >
-                      <td
-                        ><button
+                            }}
+                          >
+                            Load current retained operation
+                          </button>{/if}
+                      </td>
+                      <td>
+                        <button
                           disabled={busy || signedOut}
-                          onclick={() => chooseRevision('before', item)}>Use as before</button
-                        ><button
+                          onclick={() => chooseRevision('before', item)}
+                        >
+                          Use as before
+                        </button><button
                           disabled={busy || signedOut}
-                          onclick={() => chooseRevision('after', item)}>Use as after</button
-                        ></td
-                      ></tr
-                    >{/each}
+                          onclick={() => chooseRevision('after', item)}
+                        >
+                          Use as after
+                        </button>
+                      </td>
+                    </tr>{/each}
                 </tbody>
               </table>
             </div>
@@ -669,15 +692,18 @@
             <button
               disabled={busy || signedOut}
               onclick={() => select({ kind: 'history', after: -1, target: null })}
-              >Refresh history window</button
             >
+              Refresh history window
+            </button>
             <button
               disabled={busy || signedOut || history.next_after === null}
               onclick={() => {
                 if (history.next_after !== null)
                   select({ kind: 'history', after: history.next_after, target: history.target });
-              }}>Next revisions</button
+              }}
             >
+              Next revisions
+            </button>
           </div>
         {:else if packages}
           <h4>Recorded packages and licenses · revision {packages.selection.revision}</h4>
@@ -713,8 +739,9 @@
                 <h5>
                   {row.package.name}
                   {row.package.version}
-                  <small>({row.ecosystem}{row.location ? `, ${row.location}` : ''})</small
-                  >{#if row.license.agpl}<span class="license-flag">AGPL flagged</span>{/if}
+                  <small>
+                    ({row.ecosystem}{row.location ? `, ${row.location}` : ''})
+                  </small>{#if row.license.agpl}<span class="license-flag">AGPL flagged</span>{/if}
                 </h5>
                 <p>
                   Declared license: <strong>{row.license.declared ?? 'unknown'}</strong>; AGPL
@@ -741,15 +768,19 @@
                   signedOut ||
                   detail.phase !== 'observed' ||
                   !packageOffsets.length}
-                onclick={() => stepPackages(false)}>Previous packages</button
+                onclick={() => stepPackages(false)}
               >
+                Previous packages
+              </button>
               <button
                 disabled={busy ||
                   signedOut ||
                   detail.phase !== 'observed' ||
                   packages.next_offset === null}
-                onclick={() => stepPackages(true)}>Next packages</button
+                onclick={() => stepPackages(true)}
               >
+                Next packages
+              </button>
             </div>
           {/if}
           {#if detail.phase === 'changed'}<p class="notice">
@@ -758,8 +789,9 @@
           <button
             disabled={busy || signedOut}
             onclick={() => select({ kind: 'history', after: -1, target: null })}
-            >Back to revision history</button
           >
+            Back to revision history
+          </button>
         {:else if comparison}
           <h4>
             Lockfile comparison · revision {comparison.before.revision} → {comparison.after
@@ -838,15 +870,19 @@
             <div class="page-controls">
               <button
                 disabled={busy || signedOut || detail.phase !== 'observed' || !diffOffsets.length}
-                onclick={() => stepComparison(false)}>Previous differences</button
+                onclick={() => stepComparison(false)}
               >
+                Previous differences
+              </button>
               <button
                 disabled={busy ||
                   signedOut ||
                   detail.phase !== 'observed' ||
                   comparison.next_offset === null}
-                onclick={() => stepComparison(true)}>Next differences</button
+                onclick={() => stepComparison(true)}
               >
+                Next differences
+              </button>
             </div>
           {/if}
           {#if detail.phase === 'changed'}<p class="notice">
@@ -876,21 +912,26 @@
                 onclick={() => {
                   if (selection?.kind === 'probes')
                     select({ ...selection, offset: Math.max(0, probes.offset - 8) });
-                }}>Previous probes</button
+                }}
               >
+                Previous probes
+              </button>
               <button
                 disabled={busy || signedOut || probes.next_offset === null}
                 onclick={() => {
                   if (selection?.kind === 'probes' && probes.next_offset !== null)
                     select({ ...selection, offset: probes.next_offset });
-                }}>Next probes</button
+                }}
               >
+                Next probes
+              </button>
             </div>{/if}
           <button
             disabled={busy || signedOut}
             onclick={() => select({ kind: 'history', after: -1, target: null })}
-            >Back to revision history</button
           >
+            Back to revision history
+          </button>
         {/if}
       </section>
     {/if}

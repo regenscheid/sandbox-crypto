@@ -109,15 +109,15 @@
   {:else}
     <p class="muted">It has no fields of its own.</p>
   {/if}
-  <label class="reason"
-    >Your note: what you read, and why you {accepting ? 'accept' : 'reject'} the claim
+  <label class="reason">
+    Your note: what you read, and why you {accepting ? 'accept' : 'reject'} the claim
     <textarea bind:value={note} maxlength={MAX_ASSESSMENT_NOTE} rows="3" disabled={saving.busy}
-    ></textarea></label
-  >
+    ></textarea>
+  </label>
   <p>
-    <button type="button" disabled={saving.busy || moved || conflict !== null} onclick={confirm}
-      >{accepting ? 'Accept' : 'Reject'} the claim at r{reading.revision}</button
-    >
+    <button type="button" disabled={saving.busy || moved || conflict !== null} onclick={confirm}>
+      {accepting ? 'Accept' : 'Reject'} the claim at r{reading.revision}
+    </button>
     <button type="button" disabled={saving.busy} onclick={oncancel}>Cancel</button>
   </p>
   {#if problem}<p class="problem" role="alert">{problem}</p>{/if}

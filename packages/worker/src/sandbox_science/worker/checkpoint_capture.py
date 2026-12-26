@@ -105,12 +105,13 @@ def capture_upload(
     settings: Storage,
     capture: CaptureMode,
     *,
+    subdirectory: bool = False,
     timeout: float = 3600,
     clock: Clock = SYSTEM_CLOCK,
 ) -> tuple[str, CheckpointReceipt, int]:
     """Capture ``root`` under ``source`` into the store; the manifest's SHA-256, the
     receipt and how many chunks were written (the rest already read back exactly)."""
-    check_prefix(root, source)
+    check_prefix(root, source, subdirectory=subdirectory)
     skipped: list[SkippedEntry] = []
     with (
         Objects(settings, timeout=timeout, clock=clock) as objects,
@@ -119,7 +120,7 @@ def capture_upload(
     ):
         summary = encode(root, source, sink, skipped=skipped)
         sink.flush()
-        check_prefix(root, source)
+        check_prefix(root, source, subdirectory=subdirectory)
         if sink.total != summary.size or not sink.chunks:
             raise ValueError("checkpoint sink lost bytes")
         receipt = CheckpointReceipt(

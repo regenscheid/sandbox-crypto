@@ -68,8 +68,10 @@
           reading = $state.snapshot(entry);
           recorded = null;
           problem = null;
-        }}>I checked this revision…</button
+        }}
       >
+        I checked this revision…
+      </button>
     </p>
     {#if recorded !== null}<p role="status">
         Your check of r{recorded} is recorded.{entry.type === 'reference'
@@ -105,17 +107,17 @@
         </p>
       {/if}
       <LedgerCheckText entry={reading} />
-      <label class="reason"
-        >A note (optional): what you checked, and how
-        <textarea bind:value={note} maxlength={MAX_NOTE} rows="3" disabled={saving.busy}
-        ></textarea></label
-      >
+      <label class="reason">
+        A note (optional): what you checked, and how
+        <textarea bind:value={note} maxlength={MAX_NOTE} rows="3" disabled={saving.busy}></textarea>
+      </label>
       <p>
-        <button type="button" disabled={saving.busy || moved} onclick={confirm}
-          >Record my check of r{reading.revision}</button
-        >
-        <button type="button" disabled={saving.busy} onclick={() => (reading = null)}>Cancel</button
-        >
+        <button type="button" disabled={saving.busy || moved} onclick={confirm}>
+          Record my check of r{reading.revision}
+        </button>
+        <button type="button" disabled={saving.busy} onclick={() => (reading = null)}>
+          Cancel
+        </button>
       </p>
       {#if problem}<p class="problem" role="alert">{problem}</p>{/if}
     </div>

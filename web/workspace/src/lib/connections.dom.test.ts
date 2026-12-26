@@ -15,6 +15,7 @@ import ProjectServers from '../views/ProjectServers.svelte';
 import type { ManagedOverview, Shown, Viewer } from './api-types';
 import { connected, managedOverview, meta, REGISTRATION, shown } from './managedTesting';
 import { endedSignIn } from './connections';
+import { places } from './places';
 import { setViewer } from './viewer.svelte';
 
 const MEMBER: Viewer = { user: 'bob', login: 'forward', admin: false, admin_group: 'atlas-admins' };
@@ -804,5 +805,11 @@ describe('a project’s servers', () => {
     expect(scrolled.mock.contexts.map((element) => (element as HTMLElement).id)).toContain(
       'server:oauth-server',
     );
+    // One who comes back to it is brought to the place they left instead.
+    scrolled.mockClear();
+    vi.spyOn(places, 'holds').mockReturnValue(true);
+    place(ManagedPage, { server: 'oauth-server' });
+    await settle();
+    expect(scrolled).not.toHaveBeenCalled();
   });
 });

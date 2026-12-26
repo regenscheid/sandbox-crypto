@@ -192,14 +192,16 @@ class Revisions:
         lockfile: Prepared | None = None,
         operation: str | None = None,
         notes: Sequence[str] = (),
+        over_new_base: bool = False,
     ) -> int | None:
         """The environment's revision once ``fingerprint`` is counted.
 
         The first fingerprint is revision 0, and each different one counts one up,
         recorded with how its change came, and the provisioning operation whose step made
         it, if one did. ``lockfile`` is kept for a new revision, or for the current one while
-        it has none, and deleted otherwise. Returns None while the environment has no
-        revision, as when the fingerprint is not one.
+        it has none, and deleted otherwise. ``over_new_base`` says that only the image's
+        base changed under the workspace's layer (``Store.add_revision``). Returns None
+        while the environment has no revision, as when the fingerprint is not one.
         """
         try:
             return self._observe(
@@ -212,6 +214,7 @@ class Revisions:
                 lockfile,
                 operation,
                 notes,
+                over_new_base,
             )
         finally:
             if lockfile is not None:
@@ -228,6 +231,7 @@ class Revisions:
         lockfile: Prepared | None,
         operation: str | None = None,
         notes: Sequence[str] = (),
+        over_new_base: bool = False,
     ) -> int | None:
         record = self.store.revision(environment_id)
         if not isinstance(fingerprint, str) or not _FINGERPRINT.fullmatch(fingerprint):
@@ -251,7 +255,7 @@ class Revisions:
             recorded_at=_now(),
         )
         current = RevisionRecord(revision, fingerprint, entry.changed_by or "")
-        self.store.add_revision(environment_id, current, entry)
+        self.store.add_revision(environment_id, current, entry, over_new_base=over_new_base)
         if lockfile is not None:
             self._write(lockfile)  # in case it was deleted as unused meanwhile
         self._keep(environment_id)

@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: MIT
-"""The parts of MCP's Streamable HTTP wire format that both MCP enforcement points read.
+"""The parts of MCP's Streamable HTTP wire format that the platform reads.
 
-The MCP proxy and the policy middleware (D98) decide a message only as the server will
-read it: strict JSON (duplicate keys, ``NaN`` and infinities are refused, as OpenShell's
-MCP inspection refuses duplicate keys), only the parameters MCP defines for a request
-(a server whose JSON decoder ignores the case of keys, as Go's does, would read ``NAME``
-as the tool name the policy never saw), and server-sent events for answers.
+The policy middleware (D98) decides a message only as the server will read it: strict JSON
+(duplicate keys, ``NaN`` and infinities are refused, as OpenShell's MCP inspection refuses
+duplicate keys), only the parameters MCP defines for a request or a notification (a server
+whose JSON decoder ignores the case of keys, as Go's does, would read ``NAME`` as the tool
+name the policy never saw), and server-sent events for answers.
+
+``loads`` reads UTF-8 and nothing else. A request that says its body is in another charset
+is refused before it gets here, since the server would decode the same bytes into another
+message (``policy_middleware.mcp``).
 """
 
 from __future__ import annotations
@@ -37,8 +41,18 @@ MCP_REQUEST_PARAMS: Final[Mapping[str, frozenset[str]]] = {
     "completion/complete": frozenset({"ref", "argument", "context"}),
     "logging/setLevel": frozenset({"level"}),
 }
-"""The parameters MCP (2025-03-26 to 2025-11-25) defines for each request an enforcement
-point passes on, besides ``_meta``."""
+"""The parameters MCP (2025-03-26 to 2025-11-25) defines for each request the middleware
+passes on, besides ``_meta``."""
+
+MCP_NOTIFICATION_PARAMS: Final[Mapping[str, frozenset[str]]] = {
+    "notifications/initialized": frozenset(),
+    "notifications/cancelled": frozenset({"requestId", "reason"}),
+    "notifications/progress": frozenset({"progressToken", "progress", "total", "message"}),
+    "notifications/roots/list_changed": frozenset(),
+}
+"""The parameters MCP (2025-03-26 to 2025-11-25) defines for each notification a client
+sends, besides ``_meta``. The 2025-11-25 revision's ``notifications/tasks/status`` is left
+out, as the policy denies every task method."""
 
 PLACEHOLDER_MARK: Final = b"openshell:resolve:"
 """What every OpenShell placeholder starts with."""
@@ -110,11 +124,29 @@ def forwarded_params(method: str, params: Mapping[str, object] | None) -> JsonOb
         return None
     if "task" in params:
         raise McpWireError("task-augmented requests are not supported")
-    if not params.keys() - {"_meta"} <= known:
-        raise McpWireError(f"{method} has parameters MCP does not define")
-    arguments = params.get("arguments")
+    fields = _defined(method, params, known)
+    arguments = fields.get("arguments")
     if arguments is not None and not isinstance(arguments, dict):
         raise McpWireError(f"{method} arguments must be an object")
+    return fields
+
+
+def notification_params(method: str, params: Mapping[str, object] | None) -> JsonObject | None:
+    """The parameters of a message without an ``id``, as they are decided.
+
+    JSON-RPC reads such a message as a notification, whatever its method, but a server may
+    still act on it: a ``tools/call`` would run, its answer lost. So only what
+    ``MCP_NOTIFICATION_PARAMS`` names passes, ``_meta`` left out as for a request.
+    """
+    known = MCP_NOTIFICATION_PARAMS.get(method)
+    if known is None:
+        raise McpWireError(f"{method!r} without an id is not a notification a client sends")
+    return None if params is None else _defined(method, params, known)
+
+
+def _defined(method: str, params: Mapping[str, object], known: frozenset[str]) -> JsonObject:
+    if not params.keys() - {"_meta"} <= known:
+        raise McpWireError(f"{method} has parameters MCP does not define")
     return {key: params[key] for key in sorted(known) if key in params}
 
 

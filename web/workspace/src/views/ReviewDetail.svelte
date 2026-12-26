@@ -111,9 +111,9 @@
         </details>
       </li>{/each}
   </ul>
-  {#if panel.evidence.next !== null}<button disabled={busy} onclick={() => browser.evidence.more()}
-      >Load more snapshot evidence</button
-    >{/if}
+  {#if panel.evidence.next !== null}<button disabled={busy} onclick={() => browser.evidence.more()}>
+      Load more snapshot evidence
+    </button>{/if}
   {#if panel.evidence.error}<ErrorMessage error={panel.evidence.error} />{/if}
   <!-- The evidence text read from this review's list, here beside it. -->
   {#if panel.text.items.length}{#if shownMark}<p class="context">
@@ -130,14 +130,14 @@
         {actions}
       />{:else}<PinnedEvidencePreview
         text={browser.text.text()}
-      />{/if}{#if panel.text.next !== null}<button onclick={() => browser.text.list.more()}
-        >Read next evidence slice</button
-      >{/if}{/if}
+      />{/if}{#if panel.text.next !== null}<button onclick={() => browser.text.list.more()}>
+        Read next evidence slice
+      </button>{/if}{/if}
   {#if panel.text.error}<ErrorMessage error={panel.text.error} />{/if}
   <h4>Audit records</h4>
-  <button disabled={busy || panel.records.next === null} onclick={() => browser.records.more()}
-    >{panel.records.items.length ? 'Load more audit records' : 'Load review audit records'}</button
-  >
+  <button disabled={busy || panel.records.next === null} onclick={() => browser.records.more()}>
+    {panel.records.items.length ? 'Load more audit records' : 'Load review audit records'}
+  </button>
   <ul>
     {#each panel.records.items as record, index (index)}<li>
         <details>

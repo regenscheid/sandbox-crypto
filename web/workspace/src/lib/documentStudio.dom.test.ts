@@ -2,14 +2,19 @@
 /**
  * The document page as a place to write: it lands in the editor on a document's current
  * revision, stays there after a save, follows a newer revision while nothing is unsaved,
- * and marks in the text what the comments beside it are on.
+ * marks in the text what the comments beside it are on, and stands the Source view in for a
+ * document the Rich view cannot read.
  */
+import type { MarkdownIt } from 'markdown-it';
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, expect, it, vi } from 'vitest';
 import { revisionOf } from '../editor/revisionTesting';
 import DocumentView from '../views/DocumentView.svelte';
 import type { CommentThread, DocumentRevision } from './api';
 import { documentDrafts } from './drafts';
+import { documentParser, parser } from './markdown';
+import { places } from './places';
+import { followLink } from './placesTesting';
 import { reactiveProps } from './reactiveProps.svelte';
 
 const mounted: ReturnType<typeof mount>[] = [];
@@ -168,6 +173,17 @@ it.each([
   const marked = await shown(() => root.querySelector('.focused'));
   expect([marked.tagName, marked.textContent!.trim()]).toEqual([tag, words]);
 });
+it.each([
+  ['a link names, into view', false],
+  ['the page was left with, not into view, on coming back', true],
+])('brings the block %s', async (_, back) => {
+  const scrolled = vi.spyOn(Element.prototype, 'scrollIntoView').mockImplementation(() => {});
+  vi.spyOn(places, 'holds').mockReturnValue(back);
+  server();
+  const { root } = await open({ revision: 1, block: 'b2' });
+  await shown(() => root.querySelector('.focused'));
+  expect(scrolled).toHaveBeenCalledTimes(back ? 0 : 1);
+});
 const rich = (root: HTMLElement) =>
   root.querySelector<HTMLElement>('[aria-label="Rich document editor"]');
 const button = (root: HTMLElement, name: string) =>
@@ -206,6 +222,31 @@ it('lands in the editor on the current revision, with the comments beside it', a
   await settle();
   expect(root.querySelector('.document-reading')).toBeNull();
   expect(rich(root)).toBe(editor);
+});
+
+it('opens on Back in the view the user left it in, and in the editor from a link', async () => {
+  server();
+  history.replaceState(null, '', '#/projects/p1/documents/doc-1');
+  const end = places.follow(() => {});
+  const first = await open();
+  await shown(() => rich(first.root));
+  button(first.root, 'Reading view')!.click();
+  await settle();
+  const leave = async (hash: string) => {
+    followLink(hash);
+    await unmount(mounted.pop()!);
+    document.body.innerHTML = '';
+  };
+  await leave('#/projects/p1/ledger');
+  history.back();
+  const again = await open();
+  await shown(() => again.root.querySelector('.document-reading'));
+  expect(rich(again.root)).toBeNull();
+  await leave('#/projects/p1/documents/doc-1');
+  const fresh = await open();
+  await shown(() => rich(fresh.root));
+  expect(fresh.root.querySelector('.document-reading')).toBeNull();
+  end();
 });
 
 it('opens an earlier revision, and a block a link names, in the reading view', async () => {
@@ -385,4 +426,58 @@ it('marks the text of an open thread, and shows the thread when its text is chos
   button(root, 'Rich')!.click();
   await shown(() => editor.textContent?.includes('Changed.'));
   expect(editor.querySelector('[data-thread]')).toBeNull();
+});
+
+/**
+ * The parser the editor reads a document's dialect with throws on any text holding `fails`.
+ * That is a parser of its own (`dialect.ts`), so the renderer's two keep reading as ever:
+ * the reading view, the hidden-character banner and this test's server are unaffected, and
+ * the only parse left failing is the one the landing view of a current revision makes.
+ */
+function failTheDialectParse(): void {
+  const shared = Object.getPrototypeOf(documentParser) as { parse: MarkdownIt['parse'] };
+  const parse = shared.parse;
+  vi.spyOn(shared, 'parse').mockImplementation(function (this: MarkdownIt, source, env) {
+    if (this !== documentParser && this !== parser && source.includes('fails'))
+      throw new RangeError('Invalid <string> length');
+    return parse.call(this, source, env);
+  });
+}
+
+it('stands the Source view in for a document the Rich view cannot read, and says why', async () => {
+  failTheDialectParse();
+  const unreadable = first.replace('holds', 'fails');
+  server().revise(unreadable);
+  const { root } = await open();
+  const notice = await shown(() => root.querySelector('.rich-notice'));
+  expect(notice.textContent).toContain(
+    'The Rich view could not open: this document could not be read ' +
+      '(RangeError: Invalid <string> length)',
+  );
+  // The draft is the whole document, to write on in Source, and the page shows as ever.
+  expect(draft(root).value).toBe(unreadable);
+  expect(button(root, 'Source')!.getAttribute('aria-pressed')).toBe('true');
+  expect(rich(root)).toBeNull();
+  expect(meta(root)).toContain('revision 2');
+  expect(button(root, 'Save')).toBeDefined();
+});
+
+it('stands the Source view in when a draft being written stops being readable', async () => {
+  failTheDialectParse();
+  const unreadable = first.replace('holds', 'fails');
+  server();
+  const { root } = await open();
+  await shown(() => rich(root));
+  await type(root, unreadable);
+  button(root, 'Rich')!.click();
+  const notice = await shown(() => root.querySelector('.rich-notice'));
+  expect(notice.textContent).toContain(
+    'The Rich view could not show this draft: this document could not be read ' +
+      '(RangeError: Invalid <string> length)',
+  );
+  // The Rich view never takes a draft it has no reading of: a formula shown there as plain
+  // text would be saved as plain text.
+  expect(button(root, 'Source')!.getAttribute('aria-pressed')).toBe('true');
+  expect(root.querySelector('.rich-pane')?.hasAttribute('hidden')).toBe(true);
+  expect(draft(root).value).toBe(unreadable);
 });

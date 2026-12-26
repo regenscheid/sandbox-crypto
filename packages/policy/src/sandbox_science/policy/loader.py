@@ -14,7 +14,6 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
-from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from itertools import pairwise
 from os import PathLike
@@ -41,9 +40,6 @@ MAX_INDENT_COLUMNS: Final = 48
 # A run of four or more spaces inside a line could push the rest of the line out
 # of view; it is allowed only to align a comment.
 _BLANK_RUN_RE: Final = re.compile(r" {4,}")
-
-# The stubs leave yaml.scan and token marks untyped.
-_scan = cast("Callable[..., Iterable[object]]", yaml.scan)  # pyright: ignore[reportUnknownMemberType]
 
 _TAG: Final = "tag:yaml.org,2002:"
 # Scalar forms accepted for each implicitly resolved type. YAML 1.1 would also read
@@ -195,12 +191,12 @@ def _token_coverage(text: str, label: str) -> bytearray:
     """
     covered = bytearray(len(text))
     try:
-        scanned = list(_scan(text, Loader=yaml.SafeLoader))
+        scanned = list(yaml.scan(text, Loader=yaml.SafeLoader))
     except yaml.YAMLError as exc:
         raise PolicyLoadError(f"{label} is not valid YAML: {exc}") from exc
     spans: list[tuple[int, int, int]] = []
     for raw in scanned:
-        token = cast("_Token", raw)
+        token = cast("_Token", raw)  # the stubs leave its marks untyped
         start, end = token.start_mark.index, token.end_mark.index
         if isinstance(raw, yaml.ScalarToken) and token.start_mark.line != token.end_mark.line:
             raise PolicyLoadError(

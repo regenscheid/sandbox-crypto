@@ -1470,15 +1470,15 @@ async def test_child_idle_max_releases_a_settled_environment_during_a_run(
         environments: dict[str, str] = {}
         async with made.lease():
             # Both end during this run: a main run's start accepts what a stopped one left.
-            for delegation, ending in (
+            for given, ending in (
                 (settled, Ending("interrupted", "interrupted")),
                 (awaiting, Ending("returned", "answered", result={"status": "partial"})),
             ):
-                records.start(PROJECT, SESSION, delegation)
-                found = await made.placement.admit(delegation.delegation_id, [])
-                environments[delegation.delegation_id] = found.environment_id
-                records.place(PROJECT, SESSION, delegation.delegation_id, found.environment_id)
-                records.end(PROJECT, SESSION, delegation.delegation_id, ending)
+                records.start(PROJECT, SESSION, given)
+                found = await made.placement.admit(given.delegation_id, [])
+                environments[given.delegation_id] = found.environment_id
+                records.place(PROJECT, SESSION, given.delegation_id, found.environment_id)
+                records.end(PROJECT, SESSION, given.delegation_id, ending)
             assert records.get(PROJECT, SESSION, awaiting.delegation_id).review == "awaiting"
             clock.advance(400)  # past the sweep's interval, within child_idle_max
             await made.notices("turn", turn)

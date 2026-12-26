@@ -25,12 +25,13 @@ COMPUTE_LIMITS: Final = ("cpu", "memory", "pids", "workspace_disk")
 """The policy's resources that only the compute driver could apply to a sandbox."""
 PLACED_LIMITS: Final = frozenset({"cpu", "memory"})
 """Those a Kubernetes placement applies (``KubernetesProfile.driver_json``), as the Pod's
-CPU and memory limits. OpenShell 0.1.12's driver configuration carries no process limit
-(a node's ``podPidsLimit`` is the kubelet's, alike for every Pod) and no workspace size
-(the workspace is a claim the gateway sizes alike for every sandbox), so nothing applies
-``pids`` or ``workspace_disk``. The placement's ephemeral-storage limit is the profile's
-own: it bounds the container's writable layer and logs, not the workspace claim. Without
-a placement (the VM driver, or a gateway's defaults) none of the four is applied."""
+CPU and memory limits. OpenShell 0.1.14's driver configuration carries no process limit
+(a node's ``podPidsLimit`` is the kubelet's, alike for every Pod), so nothing applies
+``pids``. A placement does not set the workspace's size, which that configuration has taken
+since 0.1.13 (``workspace_storage_size``): the gateway sizes every sandbox's claim alike, so
+nothing applies ``workspace_disk`` either. The placement's ephemeral-storage limit is the
+profile's own: it bounds the container's writable layer and logs, not the workspace claim.
+Without a placement (the VM driver, or a gateway's defaults) none of the four is applied."""
 
 
 def unapplied_limits(resources: Resources, *, placed: bool) -> tuple[str, ...]:
@@ -148,13 +149,13 @@ class KubernetesProfile(BaseModel):
         return cpu, memory
 
     def driver_json(self, cap: Resources) -> str:
-        """Render OpenShell 0.1.12's typed config, narrowing CPU/memory by project/pool caps.
+        """Render OpenShell 0.1.14's typed config, narrowing CPU/memory by project/pool caps.
 
-        It renders only keys 0.1.12's Kubernetes driver accepts: ``pod`` (``node_selector``,
+        It renders only keys 0.1.14's Kubernetes driver accepts: ``pod`` (``node_selector``,
         ``runtime_class_name``), ``containers.agent.resources``; the driver refuses any other
         key at every level, ``pod.labels`` included. A connector sandbox adds its anchor
         claim's ``volumes`` and ``volume_mounts``
-        (``runtime_manager.settings.connector_driver_config`` in the launcher), which 0.1.12
+        (``runtime_manager.settings.connector_driver_config`` in the launcher), which the driver
         accepts too. Ephemeral storage is not the persistent workspace's disk allowance. PVC
         capacity and archive/restore remain separate lifecycle configuration.
         """

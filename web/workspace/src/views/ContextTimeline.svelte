@@ -252,13 +252,13 @@
       {:else}<li>No auxiliary model intents in the latest snapshot.</li>{/each}
     </ol>
   {/if}
-  <button type="button" disabled={poll.busy || poll.phase === 'signed_out'} onclick={refresh}
-    >{poll.busy
+  <button type="button" disabled={poll.busy || poll.phase === 'signed_out'} onclick={refresh}>
+    {poll.busy
       ? 'Loading observations…'
       : moreAnswers || moreEvents
         ? 'Load next page'
-        : 'Refresh observations'}</button
-  >
+        : 'Refresh observations'}
+  </button>
 </section>
 
 <style>

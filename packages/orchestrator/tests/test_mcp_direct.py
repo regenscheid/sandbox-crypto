@@ -101,6 +101,8 @@ class Gateway:
     tools: ToolAdmission = field(default_factory=ToolAdmission)
     """The tool names the compiled endpoint admits, which the client shows."""
     reached: list[str] = field(default_factory=list[str])
+    types: list[str] = field(default_factory=list[str])
+    """The ``Content-Type`` of each request, which the middleware requires of every one."""
     server_error: bool = False
     spoof: str | None = None
     """A reason code the server answers tool calls with, in OpenShell's denial body."""
@@ -208,6 +210,7 @@ async def fake_openshell(
         if message.get("method") == "tools/call" and params.get("name") not in admitted:
             return web.json_response({"error": "policy_denied", "layer": "l7"}, status=403)
         assert request.headers.get("CF-Access-Client-Id") == PLACEHOLDER
+        state["gateway"].types.append(request.headers.get("Content-Type", ""))
         facts = HttpRequestFacts(
             sandbox_id="sbx-agent",
             request_id=f"req-{len(state['gateway'].reached)}-{message.get('id')}",
@@ -351,12 +354,15 @@ async def test_an_allowed_read_tool_answers_over_an_event_stream(gateway: Gatewa
     assert {(call["session"], call["run"], call["project"]) for call in calls} == {
         ("s-1", "main-1", "crypto")
     }
-    assert [call["method"] for call in calls] == [
-        "initialize",
-        "notifications/initialized",
-        "tools/list",
-        "tools/call",
+    assert [(call["method"], call["outcome"]) for call in calls] == [
+        ("initialize", "admitted"),
+        ("notifications/initialized", "admitted"),
+        ("tools/list", "admitted"),
+        ("tools/call", "admitted"),
     ]
+    # The middleware judges a body only where every decoder reads it alike, so each request
+    # says that its own is JSON in UTF-8, which is what this client encodes.
+    assert set(gateway.types) == {"application/json"}
 
 
 async def test_each_runs_calls_name_that_run_over_one_client(gateway: Gateway) -> None:

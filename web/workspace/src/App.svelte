@@ -3,6 +3,7 @@
   import { guardPendingUploads } from './lib/uploadDrafts.svelte';
   import { focusPanel } from './lib/focusPanel';
   import { api } from './lib/api';
+  import { places } from './lib/places';
   import { setViewer, viewer } from './lib/viewer.svelte';
   import { onSignOut } from './lib/session';
   import WorkspaceSidebar from './views/WorkspaceSidebar.svelte';
@@ -64,13 +65,12 @@
     if (window.innerWidth <= 760) navigationOpen = false;
   }
 
-  $effect(() => {
-    const follow = () => {
+  // The view changes with the address, and Back and Forward bring it back to its place.
+  $effect(() =>
+    places.follow(() => {
       hash = window.location.hash;
-    };
-    window.addEventListener('hashchange', follow);
-    return () => window.removeEventListener('hashchange', follow);
-  });
+    }),
+  );
 
   $effect(() => {
     // Who the session is, for the sidebar's name and the admin-only buttons (D104).
@@ -105,8 +105,10 @@
   onclick={(event) => {
     event.preventDefault();
     document.getElementById('workspace-content')?.focus();
-  }}>Skip to content</a
+  }}
 >
+  Skip to content
+</a>
 <div
   class="workspace-shell"
   class:nav-open={navigationOpen && !loggedOut}
@@ -132,8 +134,10 @@
           class="drawer-close"
           onclick={() => {
             navigationOpen = false;
-          }}>Close navigation ×</button
-        >{/if}
+          }}
+        >
+          Close navigation ×
+        </button>{/if}
       <WorkspaceSidebar
         {route}
         close={closeDrawer}
@@ -162,8 +166,10 @@
         aria-controls="workspace-navigation"
         onclick={() => {
           navigationOpen = true;
-        }}><Icon name="sidebar" /></button
-      >{/if}
+        }}
+      >
+        <Icon name="sidebar" />
+      </button>{/if}
     <main
       id="workspace-content"
       class:session-main={inSession}

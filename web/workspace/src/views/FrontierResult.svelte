@@ -49,21 +49,25 @@
 
 {#snippet entries(handles: readonly string[])}
   {#each handles as handle, index (index)}{index > 0 ? ', ' : ''}{#if ENTRY_NAME.test(handle)}<a
-        href={ledgerEntryHref(projectId, handle)}>{handle}</a
-      >{:else}{handle}{/if}{/each}
+        href={ledgerEntryHref(projectId, handle)}
+      >
+        {handle}
+      </a>{:else}{handle}{/if}{/each}
 {/snippet}
 
 <article class="card frontier-result">
   <p>
     {#if ENTRY_NAME.test(result.handle)}<a
-        href={ledgerEntryHref(projectId, result.handle, result.revision)}>{result.handle}</a
-      >{:else}{result.handle}{/if}
+        href={ledgerEntryHref(projectId, result.handle, result.revision)}
+      >
+        {result.handle}
+      </a>{:else}{result.handle}{/if}
     r{result.revision}: {result.title}
-    <span class="muted"
-      >{statusText(result.status)}, {result.origin === 'published'
+    <span class="muted">
+      {statusText(result.status)}, {result.origin === 'published'
         ? 'published'
-        : 'from this project'}</span
-    >
+        : 'from this project'}
+    </span>
   </p>
   {#if result.disputed}<p><strong class="flagged">{disputedText(result)}</strong></p>{/if}
   {#if result.unverified}
@@ -93,8 +97,9 @@
     <p class="muted files">
       Artifacts: {#each artifacts as artifact, index (index)}{index > 0
           ? ', '
-          : ''}{#if artifact.href}<a href={artifact.href}>{artifact.text}</a
-          >{:else}{artifact.text}{/if}{/each}
+          : ''}{#if artifact.href}<a href={artifact.href}>
+            {artifact.text}
+          </a>{:else}{artifact.text}{/if}{/each}
     </p>
   {/if}
   {#if result.sources.length}<p>Cites {@render entries(result.sources)}</p>{/if}

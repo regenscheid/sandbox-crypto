@@ -70,7 +70,8 @@ export const MAX_BLOCK_LINES = 200;
 /** Python's `str.isspace()` characters, all single UTF-16 units. */
 const PY_SPACE =
   '\\t\\n\\v\\f\\r\\x1c-\\x1f \\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000';
-const PY_SPACES = new RegExp(`[${PY_SPACE}]+`, 'gu');
+/** Runs of them. */
+export const PY_SPACES = new RegExp(`[${PY_SPACE}]+`, 'gu');
 /** A displayed equation's end with its label, `$$ (label)`, matched on the reversed line. */
 const EQNO_REVERSED = new RegExp(`^[${PY_SPACE}]*\\)([^)$\\r\\n]+?)\\([${PY_SPACE}]*\\$\\$`, 'u');
 

@@ -24,6 +24,7 @@ from sandbox_science.launcher.kubernetes_site import plan as site_plan
 from sandbox_science.launcher.kubernetes_site_config import load as load_site
 from sandbox_science.worker import checkpoint_jobs_cli
 from sandbox_science.worker.checkpoint_s3 import parse
+from sandbox_science.worker.cli import main as worker_main
 
 from .test_kubernetes_checkpoint import (
     NOW,
@@ -33,9 +34,12 @@ from .test_kubernetes_checkpoint import (
     configured,
     listing,
     pod,
+    printed_job_command,
     pvc,
+    sandbox_object,
     source,
     with_checkpoint,
+    workspace_mount,
 )
 from .test_kubernetes_site import site_file
 
@@ -111,6 +115,20 @@ def test_the_restore_job_writes_the_targets_claim_with_a_read_only_key_and_no_to
     assert RESTORE_VARIABLE == checkpoint_jobs_cli.RESTORE_VARIABLE
 
 
+def test_the_restore_job_mounts_the_directory_of_the_claim_its_target_mounts(monkeypatch, capsys):
+    monkeypatch.delenv(RESTORE_VARIABLE, raising=False)
+    root = rendered()
+    assert "subPath" not in workspace_mount(root)
+    nested = restore_job(restoring(), a_restore(), "workspace-t", "node-b", ATTEMPT, "sandbox")
+    nested = json.loads(json.dumps(nested))
+    assert workspace_mount(nested) == {**workspace_mount(root), "subPath": "sandbox"}
+    for job, told in ((root, False), (nested, True)):
+        command = job["spec"]["template"]["spec"]["containers"][0]["command"]
+        assert ("--subdirectory" in command) is told
+        assert worker_main(command[1:]) == 1  # the worker knows every option of it
+        assert RESTORE_VARIABLE in capsys.readouterr().err
+
+
 def test_without_a_restore_secret_no_restore_job_is_rendered():
     with pytest.raises(ValueError, match="restore_secret"):
         restore_job(configured(), a_restore(), "workspace-t", None, ATTEMPT)
@@ -126,10 +144,67 @@ def test_the_restore_job_command_writes_one_private_job(tmp_path):
     (tmp_path / "restore.json").write_text(a_restore().model_dump_json())
     output = tmp_path / "job.json"
     arguments = ["restore-job", "--config", str(config), "--plan", str(tmp_path / "restore.json")]
-    arguments += ["--attempt", ATTEMPT]
+    arguments += ["--attempt", ATTEMPT, "--sub-path", "sandbox"]
     assert kubernetes_cli.main([*arguments, "--claim", "workspace-t", "--output", str(output)]) == 0
     assert json.loads(output.read_text())["metadata"]["generateName"] == "research-restore-"
+    assert workspace_mount(json.loads(output.read_text()))["subPath"] == "sandbox"
     assert output.stat().st_mode & 0o077 == 0
+
+
+def test_the_printed_restore_job_command_takes_a_workspace_at_the_claims_root(tmp_path):
+    """A target made before the upgrade, or after a rollback, keeps its workspace at the
+    claim's root, so step 2 prints nothing for SUB_PATH. The command step 3 prints must
+    still take that empty value (see the checkpoint steps)."""
+    config = tmp_path / "bundle.toml"
+    config.write_text(toml.dumps(with_checkpoint(restore_secret=RESTORE_SECRET)))
+    (tmp_path / "restore.json").write_text(a_restore().model_dump_json())
+    _, _, operator = restore_run()
+    arguments = printed_job_command(
+        operator.restore_steps(MANIFEST, "crypto-restored"),
+        "restore-job",
+        CONFIG=str(config),
+        CLAIM="workspace-t",
+        NODE="node-b",
+        SUB_PATH="",
+        ATTEMPT=ATTEMPT,
+    )
+    arguments = [
+        str(tmp_path / word) if word in ("restore.json", "job.json") else word for word in arguments
+    ]
+    assert kubernetes_cli.main(arguments) == 0
+    assert "subPath" not in workspace_mount(json.loads((tmp_path / "job.json").read_text()))
+
+
+def test_the_printed_restore_job_command_takes_a_claim_without_a_node(tmp_path):
+    """A target's claim bound before its first consumer carries no selected-node annotation,
+    so step 2 prints no node and ``--apply`` passes none. The option cannot be quoted empty,
+    as SUB_PATH is, so step 2 says to leave it out (see the checkpoint steps)."""
+    config = tmp_path / "bundle.toml"
+    config.write_text(toml.dumps(with_checkpoint(restore_secret=RESTORE_SECRET)))
+    (tmp_path / "restore.json").write_text(a_restore().model_dump_json())
+    _, _, operator = restore_run()
+    steps = operator.restore_steps(MANIFEST, "crypto-restored")
+    printed = (
+        "get pvc CLAIM -o"
+        r" 'jsonpath={.metadata.annotations.volume\.kubernetes\.io/selected-node}'"
+    )
+    assert any(printed in step for step in steps)
+    arguments = printed_job_command(
+        steps,
+        "restore-job",
+        left_out=("NODE",),
+        CONFIG=str(config),
+        CLAIM="workspace-t",
+        SUB_PATH="sandbox",
+        ATTEMPT=ATTEMPT,
+    )
+    arguments = [
+        str(tmp_path / word) if word in ("restore.json", "job.json") else word for word in arguments
+    ]
+    assert kubernetes_cli.main(arguments) == 0
+    rendered = json.loads((tmp_path / "job.json").read_text())
+    assert "affinity" not in rendered["spec"]["template"]["spec"]
+    assert workspace_mount(rendered)["subPath"] == "sandbox"
 
 
 # The site's restore key
@@ -202,6 +277,7 @@ def restore_run(**answers: bytes | Exception) -> tuple[Kubectl, list[str], Opera
             "checkpoint restore-plan": a_restore().model_dump_json().encode(),
             "get pvc": listing(target_claim()),
             "get pods": listing(pod("someone-else")),
+            "get sandboxes": listing(sandbox_object(f"default--{TARGET_SANDBOX}", "sandbox")),
             "restore-attempt": f"restore_attempt={ATTEMPT}\n".encode(),
             "create -f -": b"job.batch/research-restore-r1\n",
             "get job research-restore-r1": json.dumps({"status": {"succeeded": 1}}).encode(),
@@ -270,6 +346,7 @@ def test_one_restore_command_plans_creates_journals_waits_and_has_the_worker_ver
     created = json.loads(next(stdin for c, stdin in kubectl.commands if "create" in c and stdin))
     claim = created["spec"]["template"]["spec"]["volumes"][0]["persistentVolumeClaim"]
     assert claim["readOnly"] is False
+    assert workspace_mount(created)["subPath"] == "sandbox"  # as the target's Sandbox has it
     assert (
         f"job research-restore-r1: restore_tree={TREE} restore_attempt={ATTEMPT} restore_id=x"
         in (printed)
@@ -586,6 +663,8 @@ def test_the_restore_steps_warn_against_an_earlier_jobs_digest():
     _, _, operator = restore_run()
     steps = "\n".join(operator.restore_steps(MANIFEST, "crypto-restored"))
     assert "never one from an earlier Job's log" in steps
+    assert "get sandboxes.agents.x-k8s.io SANDBOX -o 'jsonpath={.spec.podTemplate" in steps
+    assert '--claim CLAIM --node NODE --sub-path "SUB_PATH"' in steps
 
 
 def test_an_interrupted_step_journals_its_failure(tmp_path):

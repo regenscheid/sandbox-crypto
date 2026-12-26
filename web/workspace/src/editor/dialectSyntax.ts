@@ -62,10 +62,14 @@ export const DIALECT_ATOMS: readonly string[] = ['inlineMath', 'math', 'yaml', '
 
 /**
  * What the parse in progress reads. A parse is synchronous, so the parser's own wrapper
- * sets this before each one (richEditor.ts), and the constructs read it.
+ * sets this before each one (richEditor.ts), and the constructs read it. It is null while
+ * the document is written, when the preset parses what it wrote without that wrapper.
  */
 export interface Reading {
   dialect: Dialect | null;
+  /** Why the renderer's parser could not read the text, when that is why `dialect` is
+   * null; null when nothing was read for another reason, as while a document is written. */
+  unread: string | null;
 }
 
 /** micromark's codes for a line ending: a carriage return, a line feed, or both. */

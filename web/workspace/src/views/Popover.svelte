@@ -44,8 +44,10 @@
     title={title ?? undefined}
     aria-haspopup="dialog"
     aria-expanded={open}
-    onclick={() => (open = !open)}>{label}</button
+    onclick={() => (open = !open)}
   >
+    {label}
+  </button>
   {#if open}
     <div class="action-popover" class:right={align === 'right'} role="dialog" aria-label={label}>
       {@render children()}

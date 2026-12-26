@@ -12,7 +12,7 @@ unavailable check never establishes rejection or a fix.
 source in one fresh Node process (`check_many`), and more than one when the batch's
 formulas exceed one request's 256 KiB; each formula gets its own macro definitions,
 and no process serves two batches.
-It imports the same pinned KaTeX 0.18.9, options, bounded effective project/document macros
+It imports the same pinned KaTeX 0.19.1, options, bounded effective project/document macros
 and deterministic repair rules as the workspace GUI. Formula text is JSON
 data; it never selects JavaScript, a shell command, a path or a network endpoint.
 The checker makes no model calls and returns no rendered HTML.
@@ -44,7 +44,7 @@ launcher runtime bytes are unchanged by the notice emission.
 
 The service operator supplies absolute paths to Node, the launcher and bundle
 when constructing `MathChecker`. Node 22.12 or newer is required; the web CI
-job uses 24.20.0. Node is not bundled into Python wheels or the orchestrator
+job uses 24.24.0. Node is not bundled into Python wheels or the orchestrator
 image. No save hook or fallback
 silently enables the checker when those paths are absent.
 

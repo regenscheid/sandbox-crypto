@@ -212,13 +212,13 @@
   <header>
     <strong>Draft <code>{draft.draft.slice(0, 12)}</code></strong>
     {#if hinted}
-      <span class="muted"
-        >created {formatTime(draft.created_at)} · from the reported listing's hints{asked}</span
-      >
+      <span class="muted">
+        created {formatTime(draft.created_at)} · from the reported listing's hints{asked}
+      </span>
     {:else}
-      <span class="muted"
-        >created {formatTime(draft.created_at)} · model {visible(draft.model ?? 'unknown')}</span
-      >
+      <span class="muted">
+        created {formatTime(draft.created_at)} · model {visible(draft.model ?? 'unknown')}
+      </span>
     {/if}
   </header>
   <p class="framing" role="note">
@@ -240,11 +240,11 @@
         <tr>
           <th scope="col">Tool</th>
           <th scope="col">In force</th>
-          <th scope="col"
-            >Proposed ({hinted ? "from the listing's hints" : "model's text"}{edited.length
+          <th scope="col">
+            Proposed ({hinted ? "from the listing's hints" : "model's text"}{edited.length
               ? ', edited'
-              : ''})</th
-          >
+              : ''})
+          </th>
           <th scope="col"><span class="sr-only">Edit</span></th>
         </tr>
       </thead>
@@ -267,8 +267,10 @@
                 <span class="pill effect">{mine.effect}</span>
                 {#if widens(mine, proposed, before)}<span
                     class="pill failed widening"
-                    title={reasonsFor(proposed, mine)}>Widens</span
-                  >{/if}
+                    title={reasonsFor(proposed, mine)}
+                  >
+                    Widens
+                  </span>{/if}
                 {#if changed(mine, proposed)}<span class="pill info">Edited</span>{/if}
                 {#if widens(mine, proposed, before)}<div class="muted widening-reasons">
                     {reasonsFor(proposed, mine)}
@@ -289,31 +291,34 @@
                   type="button"
                   aria-expanded={editing === name}
                   onclick={() => (editing = editing === name ? null : name)}
-                  >{editing === name ? 'Close' : 'Edit'}</button
-                >{/if}
+                >
+                  {editing === name ? 'Close' : 'Edit'}
+                </button>{/if}
             </td>
           </tr>
           {#if editing === name && mine}
             <tr class="editor-row">
               <td colspan="4">
                 <div class="editor" aria-label={`Edit ${name}`}>
-                  <label
-                    >Class <select
+                  <label>
+                    Class <select
                       value={mine.effect}
                       onchange={(event) =>
                         update(name, { effect: event.currentTarget.value as EffectClass })}
-                      >{#each EFFECT_CLASSES as effect}<option value={effect}>{effect}</option
-                        >{/each}</select
-                    ></label
-                  >
-                  <label class="wide"
-                    >Reason <input
+                    >
+                      {#each EFFECT_CLASSES as effect}<option value={effect}>
+                          {effect}
+                        </option>{/each}
+                    </select>
+                  </label>
+                  <label class="wide">
+                    Reason <input
                       type="text"
                       maxlength="200"
                       value={mine.reason}
                       oninput={(event) => update(name, { reason: event.currentTarget.value })}
-                    /></label
-                  >
+                    />
+                  </label>
                   <fieldset>
                     <legend>Argument rules</legend>
                     {#each mine.rules as rule, index (index)}
@@ -324,32 +329,35 @@
                           aria-label={`Remove rule ${ruleWords(rule)}`}
                           onclick={() =>
                             update(name, { rules: mine.rules.filter((_, at) => at !== index) })}
-                          >Remove</button
                         >
+                          Remove
+                        </button>
                       </div>
                     {:else}<p class="muted">No rules: every call has the class above.</p>{/each}
                     <div class="add">
                       <label>Argument <input type="text" bind:value={ruleArgument} /></label>
-                      <label
-                        >When <select
+                      <label>
+                        When <select
                           value={ruleCondition}
                           onchange={(event) =>
                             (ruleCondition =
                               event.currentTarget.value === 'equals' ? 'equals' : 'present')}
-                          ><option value="present">present</option><option value="equals"
-                            >equals</option
-                          ></select
-                        ></label
-                      >
-                      {#if ruleCondition === 'equals'}<label
-                          >Value <input type="text" bind:value={ruleValue} /></label
-                        >{/if}
-                      <label
-                        >Class <select bind:value={ruleEffect}
-                          >{#each EFFECT_CLASSES as effect}<option value={effect}>{effect}</option
-                            >{/each}</select
-                        ></label
-                      >
+                        >
+                          <option value="present">present</option><option value="equals">
+                            equals
+                          </option>
+                        </select>
+                      </label>
+                      {#if ruleCondition === 'equals'}<label>
+                          Value <input type="text" bind:value={ruleValue} />
+                        </label>{/if}
+                      <label>
+                        Class <select bind:value={ruleEffect}>
+                          {#each EFFECT_CLASSES as effect}<option value={effect}>
+                              {effect}
+                            </option>{/each}
+                        </select>
+                      </label>
                       <button type="button" onclick={() => addRule(name)}>Add rule</button>
                     </div>
                   </fieldset>
@@ -364,21 +372,24 @@
                           onclick={() =>
                             update(name, {
                               significant: mine.significant.filter((_, at) => at !== index),
-                            })}>Remove</button
+                            })}
                         >
+                          Remove
+                        </button>
                       </div>
                     {/each}
                     <div class="add">
-                      <label
-                        >Kind <select bind:value={significantKind}
-                          >{#each SIGNIFICANT_KINDS as kind}<option value={kind}>{kind}</option
-                            >{/each}</select
-                        ></label
-                      >
+                      <label>
+                        Kind <select bind:value={significantKind}>
+                          {#each SIGNIFICANT_KINDS as kind}<option value={kind}>
+                              {kind}
+                            </option>{/each}
+                        </select>
+                      </label>
                       <label>Argument <input type="text" bind:value={significantPath} /></label>
-                      <button type="button" onclick={() => addSignificant(name)}
-                        >Add significant argument</button
-                      >
+                      <button type="button" onclick={() => addSignificant(name)}>
+                        Add significant argument
+                      </button>
                     </div>
                   </fieldset>
                   {#each problems(mine) as text}<p class="problem">{text}</p>{/each}
@@ -415,8 +426,10 @@
       class="primary-button"
       disabled={blocked !== null}
       title={blocked ?? undefined}
-      onclick={open}>Accept…</button
+      onclick={open}
     >
+      Accept…
+    </button>
     {#if blocked}<p class="admin-only">{blocked}</p>{/if}
   {/if}
   {#if confirming}
@@ -455,18 +468,19 @@
           {/each}
         </ul>
       {:else}<p class="muted">No class or rule changes.</p>{/if}
-      <label class="wide"
-        >Reason (required) <textarea bind:value={reason} maxlength={MAX_REASON} rows="3"
-        ></textarea></label
-      >
+      <label class="wide">
+        Reason (required) <textarea bind:value={reason} maxlength={MAX_REASON} rows="3"></textarea>
+      </label>
       <small class="muted">{reason.length} / {MAX_REASON}</small>
       <div class="buttons">
         <button
           type="button"
           class="primary-button"
           disabled={saving || blocked !== null}
-          onclick={() => void confirm()}>{saving ? 'Accepting…' : 'Confirm acceptance'}</button
+          onclick={() => void confirm()}
         >
+          {saving ? 'Accepting…' : 'Confirm acceptance'}
+        </button>
         <button type="button" onclick={() => (confirming = false)}>Cancel</button>
       </div>
     </div>

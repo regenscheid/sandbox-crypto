@@ -79,12 +79,15 @@
         {:then shown}
           <p class="latest">
             {#if shown.result}Latest result:
-              <a href={ledgerEntryHref(project.project_id, shown.result.handle)}
-                >{shown.result.handle} {visible(shown.result.title)}</a
+              <a href={ledgerEntryHref(project.project_id, shown.result.handle)}>
+                {shown.result.handle}
+                {visible(shown.result.title)}
+              </a>
+              <span class="muted">{statusText(shown.result.status)}</span>{:else}<span
+                class="muted"
               >
-              <span class="muted">{statusText(shown.result.status)}</span>{:else}<span class="muted"
-                >No results recorded yet.</span
-              >{/if}
+                No results recorded yet.
+              </span>{/if}
           </p>
           <dl class="figures">
             <div>

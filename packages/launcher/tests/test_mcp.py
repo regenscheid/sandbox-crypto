@@ -284,6 +284,12 @@ async def test_only_the_gateways_not_found_for_the_name_means_absent(
         # As 0.1.12's CLI says them on babbage: a stopped gateway, and a name already taken.
         "Error:   \u00d7 connect error: transport error",
         "Error:   \u00d7 sandbox 'ss-orch-0123456789' already exists",
+        # As 0.1.14's say a failed connection, by its source: with the cause, and a
+        # certificate it does not trust as an error of its own.
+        "Error:   \u00d7 connect error: transport error: tcp connect error: Connection refused\n"
+        "  │ (os error 111)",
+        "Error:   \u00d7 TLS error: gateway TLS connection failed: transport error: invalid peer\n"
+        "  │ certificate: UnknownIssuer",
         "error: gateway 'babbage' not found",
         "error: /home/user/.config/openshell/client.pem: file not found",
         "Error: sandbox ss-orch-0123456789 not found",

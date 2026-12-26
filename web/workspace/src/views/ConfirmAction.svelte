@@ -77,9 +77,9 @@
     </p>{/if}
   {#if failure}<ErrorMessage error={failure} />{/if}
   <div class="buttons">
-    <button type="button" class="primary-button" disabled={busy} onclick={() => void run()}
-      >{busy ? 'Working…' : confirm}</button
-    >
+    <button type="button" class="primary-button" disabled={busy} onclick={() => void run()}>
+      {busy ? 'Working…' : confirm}
+    </button>
     <button type="button" disabled={busy} onclick={() => (open = false)}>Cancel</button>
   </div>
 </Popover>

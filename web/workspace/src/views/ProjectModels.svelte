@@ -148,20 +148,22 @@
       <p class="muted">Based on revision {expected}. Current revision {head}.</p>
       {#if expected !== head}
         <p role="alert">The saved settings changed. Your draft is still here; review it first.</p>
-        <button type="button" disabled={saving.busy} onclick={() => (expected = head)}
-          >Use current revision</button
-        >
+        <button type="button" disabled={saving.busy} onclick={() => (expected = head)}>
+          Use current revision
+        </button>
       {/if}
       <div class="actions">
-        <button type="button" disabled={saving.busy} onclick={useDefaults}
-          >Use deployment defaults</button
-        >
+        <button type="button" disabled={saving.busy} onclick={useDefaults}>
+          Use deployment defaults
+        </button>
         <button
           type="button"
           disabled={saving.busy || blocked !== null}
           title={blocked ?? undefined}
-          onclick={save}>Save agent models</button
+          onclick={save}
         >
+          Save agent models
+        </button>
       </div>
       {#if blocked}<p class="admin-only">{blocked} The models decide spend.</p>{/if}
       {#if status}<p role="status">{status}</p>{/if}

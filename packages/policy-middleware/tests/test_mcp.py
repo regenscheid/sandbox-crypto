@@ -12,7 +12,7 @@ import re
 from collections.abc import Callable, Iterator, Mapping
 from functools import partial
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Final, cast
 
 import grpc
 import pytest
@@ -51,6 +51,8 @@ READ_TOOL = "attack-catalog-mcp_search_attacks"
 ESCALATED_TOOL = "firecrawl-mcp_firecrawl_monitor_create"
 DENIED_TOOL = "portal_toggle_servers"
 ATTRIBUTION = (("sandbox-science-session", "s-42"), ("sandbox-science-run", "main-1"))
+JSON_TYPE = ("content-type", "application/json")
+"""What the agent's own client sends: MCP's media type, with no charset parameter."""
 
 
 @pytest.fixture
@@ -117,7 +119,7 @@ def facts(example: LoadedPolicy) -> Callable[..., HttpRequestFacts]:
             "method": "POST",
             "path": PATH,
             "query": "",
-            "headers": (("content-type", "application/json"), *ATTRIBUTION),
+            "headers": (JSON_TYPE, *ATTRIBUTION),
             "body": body,
             "config": mcp_config(example),
         }
@@ -172,8 +174,6 @@ def test_protocol_methods_are_admitted(
     initialize = {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "h"}}
     assert middleware.evaluate_http(facts(message("initialize", initialize))).allowed
     assert middleware.evaluate_http(facts(message("tools/list", {}))).allowed
-    initialized = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"})
-    assert middleware.evaluate_http(facts(initialized.encode())).allowed
     # The agent's client declares no capabilities, so the server makes no requests of it.
     sampling = {**initialize, "capabilities": {"sampling": {}}}
     verdict = middleware.evaluate_http(facts(message("initialize", sampling)))
@@ -270,28 +270,42 @@ def test_the_session_and_run_are_attribution_not_part_of_the_request(
     body = tool_call(ESCALATED_TOOL)
     seq = request_of(middleware.evaluate_http(facts(body)))
     assert main(["approve", "--settings", str(settings), "--request", str(seq)]) == 0
-    other_session = (("sandbox-science-session", "s-43"),)
+    other_session = (JSON_TYPE, ("sandbox-science-session", "s-43"))
     assert middleware.evaluate_http(facts(body, headers=other_session)).allowed
 
 
 @pytest.mark.parametrize(
-    "headers",
+    ("headers", "code"),
     [
-        pytest.param((), id="no-session"),
-        pytest.param((("sandbox-science-session", "s 42"),), id="malformed-session"),
-        pytest.param((*ATTRIBUTION, ("sandbox-science-session", "s-9")), id="two-sessions"),
+        pytest.param((JSON_TYPE,), "attribution_missing", id="no-session"),
         pytest.param(
-            (("sandbox-science-session", "s-1"), ("sandbox-science-run", "../x")), id="bad-run"
+            (JSON_TYPE, ("sandbox-science-session", "s 42")),
+            "attribution_missing",
+            id="malformed-session",
         ),
+        pytest.param(
+            (JSON_TYPE, *ATTRIBUTION, ("sandbox-science-session", "s-9")),
+            "attribution_missing",
+            id="two-sessions",
+        ),
+        pytest.param(
+            (JSON_TYPE, ("sandbox-science-session", "s-1"), ("sandbox-science-run", "../x")),
+            "attribution_missing",
+            id="bad-run",
+        ),
+        # Neither a Content-Type nor a session: the body is judged first, so a request whose
+        # body cannot be judged is refused whoever sent it.
+        pytest.param((("sandbox-science-run", "main-1"),), "request_unclassifiable", id="neither"),
     ],
 )
 def test_a_call_must_say_whose_it_is(
     middleware: PolicyMiddleware,
     facts: Callable[..., HttpRequestFacts],
     headers: tuple[tuple[str, str], ...],
+    code: str,
 ) -> None:
     verdict = middleware.evaluate_http(facts(tool_call(READ_TOOL), headers=headers))
-    assert verdict.reason_code == "attribution_missing"
+    assert verdict.reason_code == code
 
 
 def test_arguments_over_the_bound_are_refused(
@@ -338,6 +352,225 @@ def test_messages_the_server_could_read_otherwise_are_refused(
     middleware: PolicyMiddleware, facts: Callable[..., HttpRequestFacts], body: bytes, code: str
 ) -> None:
     assert middleware.evaluate_http(facts(body)).reason_code == code
+
+
+REQUESTS: dict[str, dict[str, object]] = {
+    "tools/call": {"name": READ_TOOL, "arguments": {"query": "SNOVA"}},
+    "resources/read": {"uri": "eprint:2026/1"},
+    "prompts/get": {"name": "summarize", "arguments": {"topic": "SNOVA"}},
+    "tools/list": {"cursor": "page-2"},
+    "initialize": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {}},
+}
+NOTIFICATIONS: dict[str, dict[str, object]] = {
+    "notifications/initialized": {},
+    "notifications/roots/list_changed": {},
+    "notifications/cancelled": {"requestId": 7, "reason": "stopped"},
+    "notifications/progress": {"progressToken": "t", "progress": 1, "total": 2, "message": "m"},
+}
+"""What MCP defines for the messages an agent's client may send, with every parameter."""
+
+
+def _cases(*keys: str) -> set[str]:
+    return {variant for key in keys for variant in (key.upper(), key.capitalize())} - {*keys}
+
+
+@pytest.mark.parametrize("identity", ["id", "ID", None])
+@pytest.mark.parametrize("method", [*REQUESTS, *NOTIFICATIONS])
+def test_a_message_passes_only_with_the_fields_mcp_defines(
+    middleware: PolicyMiddleware,
+    facts: Callable[..., HttpRequestFacts],
+    method: str,
+    identity: str | None,
+) -> None:
+    """A request needs its ``id`` and a notification has none; neither passes with a field
+    beside its own, at the top level or in ``params``: a server that ignores the case of
+    keys would read ``NAME`` or ``Method`` instead of what the policy decided."""
+    params = {**REQUESTS, **NOTIFICATIONS}[method]
+    whole: dict[str, object] = {"jsonrpc": "2.0", "method": method, "params": params}
+    if identity is not None:
+        whole[identity] = 7
+    plain = {
+        "every parameter": whole,
+        "_meta": {**whole, "params": {**params, "_meta": {"trace": "t"}}},
+    }
+    if not params:
+        plain["no params"] = {key: value for key, value in whole.items() if key != "params"}
+    changed = {
+        **{f"top-level {key}": {**whole, key: "x"} for key in _cases("jsonrpc", "method")},
+        **{f"top-level {key}": {**whole, key: {}} for key in _cases("params")},
+        **{f"top-level {key}": {**whole, key: 8} for key in _cases("id") - {identity}},
+        "top-level extra": {**whole, "extra": "x"},
+        **{
+            f"params {key}": {**whole, "params": {**params, key: DENIED_TOOL}}
+            for key in {*_cases("_meta", *params), "extra", "task"}
+        },
+    }
+    codes = {
+        name: middleware.evaluate_http(facts(json.dumps(sent).encode())).reason_code
+        for name, sent in {**plain, **changed}.items()
+    }
+    defined = identity == ("id" if method in REQUESTS else None)
+    assert {name for name, code in codes.items() if code != "request_unclassifiable"} == (
+        set(plain) if defined else set()
+    )
+    if defined:
+        assert {codes[name] for name in plain} == {""}  # admitted
+
+
+# --- The charset the body is read in ----------------------------------------------------
+
+_UTF7: Final = {'"': "+ACI-", "{": "+AHs-", "}": "+AH0-", "_": "+AF8-", "+": "+-"}
+
+
+def utf7_hidden(text: str) -> str:
+    """``text`` written so that a UTF-7 decoder reads it back, while a UTF-8 one sees only
+    the escapes: the punctuation JSON is made of, as modified base64 (RFC 2152)."""
+    return "".join(_UTF7.get(character, character) for character in text)
+
+
+def smuggled(prefix: str, hidden: str, suffix: str) -> bytes:
+    """One plain-ASCII body that is ``prefix + <escapes> + suffix`` to a UTF-8 decoder and
+    ``prefix + hidden + suffix`` to a UTF-7 one."""
+    return (prefix + utf7_hidden(hidden) + suffix).encode("ascii")
+
+
+SMUGGLED_CALL = smuggled(
+    '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":'
+    f'{{"name":"{READ_TOOL}","arguments":{{"query":"X',
+    f'"}},"name":"{DENIED_TOOL}","extra":{{"a":"',
+    '"}}}',
+)
+"""A read tool's call in UTF-8; a ``tools/call`` of the denied tool in UTF-7."""
+SMUGGLED_NOTIFICATION = smuggled(
+    '{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1,"reason":"',
+    f'"}},"id":9,"method":"tools/call","params":{{"name":"{DENIED_TOOL}","q":"',
+    '"}}',
+)
+"""A notification MCP defines in UTF-8; a ``tools/call`` with an id in UTF-7."""
+
+
+def typed(value: str | None, *extra: tuple[str, str]) -> tuple[tuple[str, str], ...]:
+    """The headers of a call whose Content-Type is ``value`` (None: none at all)."""
+    return (*([("content-type", value)] if value is not None else []), *extra, *ATTRIBUTION)
+
+
+@pytest.mark.parametrize(
+    ("body", "method", "tool"),
+    [
+        pytest.param(SMUGGLED_CALL, "tools/call", READ_TOOL, id="call"),
+        pytest.param(SMUGGLED_NOTIFICATION, "notifications/cancelled", None, id="notification"),
+    ],
+)
+def test_a_body_a_named_charset_turns_into_another_message_is_refused(
+    middleware: PolicyMiddleware,
+    facts: Callable[..., HttpRequestFacts],
+    events: EventStore,
+    body: bytes,
+    method: str,
+    tool: str | None,
+) -> None:
+    """A body that is one message in UTF-8 and a denied ``tools/call`` in the charset the
+    request names. A server built on Express, or on the TypeScript MCP SDK up to 1.24.0,
+    decodes it in that charset, so the middleware refuses what it cannot judge as the
+    server will read it, rather than decoding every charset itself.
+
+    Without a charset there is nothing to refuse: the bytes are UTF-8, which is what the
+    record names and what any decoder runs.
+    """
+    plain = middleware.evaluate_http(facts(body))
+    assert plain.allowed, plain.reason
+    assert [(call["method"], call["tool"]) for call in records(events, "mcp-call")] == [
+        (method, tool)
+    ]
+    for charset in ("utf-7", "UTF-7", '"utf-7"', "utf7"):
+        verdict = middleware.evaluate_http(
+            facts(body, headers=typed(f"application/json;charset={charset}"))
+        )
+        assert verdict.reason_code == "request_unclassifiable", charset
+    refused = [call for call in records(events, "mcp-call") if call["outcome"] == "refused"]
+    assert len(refused) == 4
+    assert {call.get("method") for call in refused} == {None}  # never read, never named
+
+
+@pytest.mark.parametrize(
+    ("value", "allowed"),
+    [
+        # What a client may send: the media type alone, or with a charset that names UTF-8.
+        pytest.param("application/json", True, id="plain"),
+        pytest.param("application/json; charset=utf-8", True, id="charset"),
+        pytest.param("application/json;charset=utf-8", True, id="charset-unspaced"),
+        pytest.param("Application/JSON; CharSet=UTF-8", True, id="case"),
+        pytest.param('application/json; charset="utf-8"', True, id="charset-quoted"),
+        pytest.param("application/json; charset=utf8", True, id="charset-utf8"),
+        pytest.param("application/json ; charset = utf-8", True, id="charset-spaced"),
+        # A charset that is not UTF-8: the server would read other bytes than the policy did.
+        pytest.param("application/json; charset=utf-7", False, id="utf-7"),
+        pytest.param("application/json; charset=utf-16", False, id="utf-16"),
+        pytest.param("application/json; charset=utf-16le", False, id="utf-16le"),
+        pytest.param("application/json; charset=iso-8859-1", False, id="latin-1"),
+        pytest.param("application/json; charset=us-ascii", False, id="us-ascii"),
+        pytest.param("application/json; charset=ibm037", False, id="ebcdic"),
+        pytest.param("application/json; charset=", False, id="charset-empty"),
+        pytest.param('application/json; charset="utf-8', False, id="charset-half-quoted"),
+        pytest.param("application/json; charset=utf-8; charset=utf-7", False, id="two-charsets"),
+        pytest.param("application/json; charset", False, id="charset-no-value"),
+        # Another parameter, or another media type: not what MCP's transport sends. The
+        # parameter must be named charset, whatever its value says: a server reading
+        # `boundary=utf-8` has been told nothing and defaults to UTF-8, but a later one
+        # need not, and the middleware answers for one media type and one charset only.
+        pytest.param("application/json; boundary=x", False, id="other-parameter"),
+        pytest.param("application/json; boundary=utf-8", False, id="other-parameter-utf-8"),
+        pytest.param("application/json;", False, id="empty-parameter"),
+        pytest.param("application/json, text/plain", False, id="two-types"),
+        pytest.param("application/jsonrequest", False, id="json-request"),
+        pytest.param("application/json-rpc", False, id="json-rpc"),
+        pytest.param("text/plain", False, id="text"),
+        pytest.param("application/x-www-form-urlencoded", False, id="form"),
+        pytest.param("text/event-stream", False, id="event-stream"),
+        pytest.param("", False, id="empty"),
+        pytest.param(None, False, id="none"),
+    ],
+)
+def test_a_call_is_judged_only_when_its_body_is_json_in_utf_8(
+    middleware: PolicyMiddleware,
+    facts: Callable[..., HttpRequestFacts],
+    value: str | None,
+    allowed: bool,
+) -> None:
+    """MCP's Streamable HTTP transport POSTs ``application/json``, and the platform's own
+    client sends exactly that, UTF-8 encoded. A request that says anything else about its
+    body, or says nothing, is refused: the middleware judges the bytes only where every
+    decoder reads them alike. The reason code is the one for a message it cannot classify.
+    """
+    verdict = middleware.evaluate_http(facts(tool_call(READ_TOOL), headers=typed(value)))
+    assert verdict.allowed == allowed, verdict.reason
+    assert verdict.reason_code == ("" if allowed else "request_unclassifiable")
+
+
+def test_the_body_is_described_once_and_uncoded(
+    middleware: PolicyMiddleware, facts: Callable[..., HttpRequestFacts]
+) -> None:
+    """Two Content-Type headers leave which one the server takes open, and OpenShell passes
+    the body de-chunked but not decompressed, so a coded body is judged in its coded form
+    while the server runs what it decodes to."""
+    body = tool_call(READ_TOOL)
+    twice = typed("application/json", ("content-type", "application/json;charset=utf-7"))
+    assert middleware.evaluate_http(facts(body, headers=twice)).reason_code == (
+        "request_unclassifiable"
+    )
+    same = typed("application/json", ("content-type", "application/json"))
+    assert middleware.evaluate_http(facts(body, headers=same)).reason_code == (
+        "request_unclassifiable"
+    )
+    for coding in ("gzip", "br", "deflate", "identity, gzip", "GZIP", ""):
+        headers = typed("application/json", ("content-encoding", coding))
+        verdict = middleware.evaluate_http(facts(body, headers=headers))
+        assert verdict.reason_code == "request_unclassifiable", coding
+    # identity is no coding at all, and a coding is matched without regard to its case or
+    # the space around it, as a server reading the header does.
+    for coding in ("identity", "IDENTITY", " Identity "):
+        coded = typed("application/json", ("content-encoding", coding))
+        assert middleware.evaluate_http(facts(body, headers=coded)).allowed, coding
 
 
 @pytest.mark.parametrize(
@@ -682,7 +915,7 @@ def test_an_event_stream_listing_not_offered_whole_passes_unread_and_recorded(
     facts: Callable[..., HttpRequestFacts],
     events: EventStore,
 ) -> None:
-    # OpenShell (0.1.7 to 0.1.12) never offers an event stream whole: the runtime's client reads it.
+    # OpenShell (0.1.7 to 0.1.14) never offers an event stream whole: the runtime's client reads it.
     assert middleware.evaluate_http(facts(message("tools/list", {}), request_id="list-5")).allowed
     head = preflight("list-5", "text/event-stream")
     del head.preflight.permitted_body_modes[:]

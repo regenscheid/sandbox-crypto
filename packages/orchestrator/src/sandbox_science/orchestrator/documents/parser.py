@@ -871,4 +871,12 @@ def markdown(*, documents: bool = True, profile: str = PROFILE) -> MarkdownIt:
 
 def tokens(text: str, *, documents: bool = True, profile: str = PROFILE) -> list[Token]:
     """The tokens of ``text``, with positions recorded in their ``meta``."""
+    # The last line starts after either kind of line end: a document's text has its own
+    # made line feeds first, but a comment's body keeps the ones it was sent, which may
+    # be lone carriage returns, and the parser reads those as line ends too.
+    last = text[max(text.rfind("\n"), text.rfind("\r")) + 1 :]
+    if ">" in last and not last.strip("> \t"):
+        # An empty line of a quote ends the text. The packages' rules for headings and
+        # containers read its first character, and without its line break it has none.
+        text += "\n"
     return markdown(documents=documents, profile=profile).parse(text, {})

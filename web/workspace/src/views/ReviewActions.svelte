@@ -51,10 +51,11 @@
             <td>{n + 1}</td>
             <td><code>{visible(action.tool)}</code></td>
             <td><bdi>{targetText(action)}</bdi></td>
-            <td
-              >{#if marked(action.outcome)}<strong class="problem">{visible(action.outcome)}</strong
-                >{:else}{visible(action.outcome)}{/if}</td
-            >
+            <td>
+              {#if marked(action.outcome)}<strong class="problem">
+                  {visible(action.outcome)}
+                </strong>{:else}{visible(action.outcome)}{/if}
+            </td>
             <td>
               {#each action.made as made, m (m)}{m > 0 ? '; ' : ''}{@render link(
                   madeLink(projectId, sessionId, made),

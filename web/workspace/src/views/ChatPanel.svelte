@@ -31,7 +31,7 @@
     type SettleAction,
     type WatchedRun,
   } from '../lib/chat';
-  import { ChatPlace } from '../lib/chatPlace';
+  import { ChatPlace, type ChatLeft } from '../lib/chatPlace';
   import { ChatScroll } from '../lib/chatScroll';
   import { attachmentDrafts, attachmentMessage } from '../lib/uploads';
   import { uploadDraft } from '../lib/uploadDrafts.svelte';
@@ -39,6 +39,7 @@
   import Icon from './Icon.svelte';
   import ModelPicker from './ModelPicker.svelte';
   import { chatDrafts } from '../lib/drafts';
+  import { places } from '../lib/places';
   import { initialPoll, Poller, type PollState } from '../lib/poller';
   import {
     answerChars,
@@ -387,11 +388,21 @@
   // The conversation follows its newest output while the reader is there (chatScroll.ts),
   // and otherwise keeps their place as the runs above it change (chatPlace.ts). Cards,
   // pictures and math take their heights at times of their own, so its size is watched, and
-  // its box's, rather than the chat's reads.
+  // its box's, rather than the chat's reads. Back and Forward bring the reader back to what
+  // they left: the runs shown, and their place in them or at the newest output.
   let history = $state<HTMLDivElement | null>(null);
   let content = $state<HTMLDivElement | null>(null);
-  const scroll = new ChatScroll();
-  const place = new ChatPlace();
+  const left = places.kept<ChatLeft>('chat');
+  const scroll = new ChatScroll(!left?.item);
+  const place = new ChatPlace(left?.item);
+  $effect(() =>
+    places.keep('chat', () => {
+      const from = chat?.runs[0]?.run;
+      if (!chat || !history || !from) return left;
+      const item = scroll.following ? null : place.leave(history);
+      return { from, opened: chat.opened, item } satisfies ChatLeft;
+    }),
+  );
   let following = $state(true);
   /** Show whether new output is followed. Jump to latest goes once it is: a keyboard that
    * was on it goes on in the conversation. */
@@ -458,6 +469,11 @@
     sizes.observe(box);
     sizes.observe(inside);
     let pointerDown = -Infinity;
+    /** The reader goes on from the place kept for them; there is none before the
+     * conversation is read. */
+    const goesOn = () => {
+      if (chat) place.forget();
+    };
     const pressed = (event: MouseEvent) => {
       // Begun after the cards' last move and within half a second of it: meant for what was
       // there before. A key's press has no detail, and answers the card that has the focus.
@@ -470,7 +486,7 @@
         event.stopPropagation();
         return;
       }
-      place.forget();
+      goesOn();
       // A menu opens over the conversation and is no fold of it.
       const fold = (event.target as Element).closest(
         'summary, [aria-expanded]:not([aria-haspopup])',
@@ -483,14 +499,16 @@
         });
     };
     const moved = (event: Event) => {
-      place.forget();
+      const { deltaX, deltaY, ctrlKey } = event as WheelEvent;
+      // Sideways a wheel goes nowhere here, as at the end of the swipe that went back.
+      if (Math.abs(deltaX) > Math.abs(deltaY)) return;
+      goesOn();
       // With Ctrl held, a wheel changes the size of the page's text and goes nowhere.
-      const { deltaY, ctrlKey } = event as WheelEvent;
       if (event.type === 'touchmove' || (deltaY < 0 && !ctrlKey)) setOut = performance.now();
       if (event.type === 'pointerdown') pointerDown = performance.now();
     };
     const typed = (event: KeyboardEvent) => {
-      place.forget();
+      goesOn();
       if (['PageUp', 'Home', 'ArrowUp'].includes(event.key)) setOut = performance.now();
       // The browser's own scroll to the end stops short of what is written meanwhile.
       if (event.key !== 'End' || event.target !== box || event.shiftKey) return;
@@ -549,6 +567,7 @@
         runs: (signal) => api.session(project, session, signal).then((detail) => detail.runs),
       },
       () => !scroll.following,
+      left,
     );
     feed = reading;
     const poller = (feedPoller = new Poller(
@@ -685,12 +704,14 @@
     <div bind:this={content}>
       {#if chat}
         {#if chat.earlier > 0 || readingEarlier}
-          <button type="button" class="show-earlier" onclick={showEarlier}
-            >{#if readingEarlier}Reading earlier messages…{:else}Show earlier messages<span
+          <button type="button" class="show-earlier" onclick={showEarlier}>
+            {#if readingEarlier}Reading earlier messages…{:else}Show earlier messages<span
                 class="muted"
-                >&nbsp;· {chat.earlier} {chat.earlier === 1 ? 'exchange' : 'exchanges'}</span
-              >{/if}</button
-          >
+              >
+                &nbsp;· {chat.earlier}
+                {chat.earlier === 1 ? 'exchange' : 'exchanges'}
+              </span>{/if}
+          </button>
         {/if}
         {#if chat.runs.length === 0 && waiting.length === 0}
           <div class="chat-welcome">
@@ -785,8 +806,8 @@
           {matches}
           choose={(index) => complete(index)}
         />
-        <label
-          ><span class="sr-only">Message to the main agent</span><textarea
+        <label>
+          <span class="sr-only">Message to the main agent</span><textarea
             aria-label="Message to the main agent"
             aria-autocomplete="list"
             aria-controls={completion.trigger ? listbox : undefined}
@@ -811,8 +832,8 @@
                 void send();
               }
             }}
-            rows="2"></textarea></label
-        >
+            rows="2"></textarea>
+        </label>
         <div class="composer-bar">
           <div class="model-picker">
             <button
@@ -822,8 +843,10 @@
               aria-haspopup="menu"
               aria-expanded={attachMenu}
               disabled={sending.busy}
-              onclick={() => (attachMenu = !attachMenu)}><Icon name="plus" size={18} /></button
+              onclick={() => (attachMenu = !attachMenu)}
             >
+              <Icon name="plus" size={18} />
+            </button>
             {#if attachMenu}<div class="model-popover attach-menu" role="menu">
                 <button
                   type="button"
@@ -832,16 +855,20 @@
                   onclick={() => {
                     attachMenu = false;
                     attach?.pick();
-                  }}>Upload files…</button
-                ><button
+                  }}
+                >
+                  Upload files…
+                </button><button
                   type="button"
                   role="menuitem"
                   class="model-option"
                   onclick={() => {
                     attachMenu = false;
                     attach?.stored();
-                  }}>Attach a stored file</button
+                  }}
                 >
+                  Attach a stored file
+                </button>
                 <div class="composer-note">Or drop files on the box · up to 100 MiB each</div>
               </div>{/if}
           </div>
@@ -853,11 +880,12 @@
             disabled={cannotSend}
             title="Send (Ctrl / ⌘ + Enter)"
             onclick={send}
-            >{#if sending.busy}Sending…{:else if next}Send as the answer{:else}<Icon
+          >
+            {#if sending.busy}Sending…{:else if next}Send as the answer{:else}<Icon
                 name="send"
                 size={16}
-              /><span class="sr-only">Send message</span>{/if}</button
-          >
+              /><span class="sr-only">Send message</span>{/if}
+          </button>
         </div>
       </div>
       <HiddenBanner text={draft.text} />

@@ -29,14 +29,15 @@
         void detail.show(issue.entry_id);
     }}
   >
-    <summary
-      ><a href={ledgerEntryHref(projectId, issue.handle)}>{issue.handle}</a>
+    <summary>
+      <a href={ledgerEntryHref(projectId, issue.handle)}>{issue.handle}</a>
       {issue.title}
-      {#if issue.open_flags > 0}<strong class="flagged">{openFlagsText(issue.open_flags)}</strong
-        >{/if}
+      {#if issue.open_flags > 0}<strong class="flagged">
+          {openFlagsText(issue.open_flags)}
+        </strong>{/if}
       <StandingBadge {projectId} standing={issue.standing} tags={entryTags(issue)} />
-      <span class="muted">r{issue.revision} · {formatTime(issue.updated)}</span></summary
-    >
+      <span class="muted">r{issue.revision} · {formatTime(issue.updated)}</span>
+    </summary>
     {#if shown.loading}<p class="muted">Loading…</p>{/if}
     {#if shown.error}<ErrorMessage error={shown.error} />{/if}
     {#if shown.value}

@@ -144,13 +144,13 @@
 />
 <article class="finding" class:resolved={folded} aria-label={`Finding ${finding.finding_id}`}>
   <details open={!folded} ontoggle={(event) => (open = event.currentTarget.open)}>
-    <summary
-      ><h3>
+    <summary>
+      <h3>
         <code class="finding-id">{finding.finding_id}</code> · {finding.severity} ·
         {finding.category.replaceAll('_', ' ')} ·
         <span class={`chip ${statusClass(finding.status)}`}>{statusLabel(finding)}</span>
-      </h3></summary
-    >
+      </h3>
+    </summary>
     <p>{statusText(finding.status, finding.latest_recheck)}</p>
     <p class="muted">Severity {finding.severity}: {severityText(finding.severity)}.</p>
     {#if finding.origin !== 'math' && finding.origin !== 'figure'}<p class="muted">
@@ -207,11 +207,13 @@
             )}{/if}
           {#if anchor.check}<button
               onclick={() => mathEvidence(anchor.check!.check, anchor.check!.math)}
-              >Read mechanical evidence</button
-            >{:else if anchor.evidence}<button
+            >
+              Read mechanical evidence
+            </button>{:else if anchor.evidence}<button
               onclick={() => pinned.read(anchor.evidence!.review, anchor.evidence!.evidence)}
-              >Read pinned evidence</button
-            >{/if}
+            >
+              Read pinned evidence
+            </button>{/if}
         </li>{/each}
     </ul>
     <details>
@@ -222,11 +224,12 @@
         <h4>Revisions</h4>
         <ul class="revisions">
           {#each revisions as item, index (index)}<li>
-              {item.what}: reviewed at {#if item.reviewedHref}<a href={item.reviewedHref}
-                  >revision {item.reviewed}</a
-                >{:else}revision {item.reviewed}{/if};
-              {#if item.currentHref}now at <a href={item.currentHref}>revision {item.current}</a
-                >{:else}{item.state}{/if}
+              {item.what}: reviewed at {#if item.reviewedHref}<a href={item.reviewedHref}>
+                  revision {item.reviewed}
+                </a>{:else}revision {item.reviewed}{/if};
+              {#if item.currentHref}now at <a href={item.currentHref}>
+                  revision {item.current}
+                </a>{:else}{item.state}{/if}
             </li>{/each}
         </ul>
       </section>{/if}
@@ -262,14 +265,14 @@
       </section>{/if}
     {#if links.predecessor || links.successor}<section class="lineage" aria-label="Lineage">
         {#if links.predecessor}<p>
-            It replaced finding <a href={links.predecessor.href}
-              ><code>{visible(links.predecessor.id)}</code></a
-            >.
+            It replaced finding <a href={links.predecessor.href}>
+              <code>{visible(links.predecessor.id)}</code>
+            </a>.
           </p>{/if}
         {#if links.successor}<p>
-            It was replaced by finding <a href={links.successor.href}
-              ><code>{visible(links.successor.id)}</code></a
-            >.
+            It was replaced by finding <a href={links.successor.href}>
+              <code>{visible(links.successor.id)}</code>
+            </a>.
           </p>{/if}
       </section>{/if}
     <!-- Each failure shows beside its own control, so a newer one is never hidden. -->
@@ -277,9 +280,9 @@
     {#if evidence.error}<ErrorMessage error={evidence.error} />{/if}
     {#if slices.items.length}<PinnedEvidencePreview
         text={pinned.text()}
-      />{#if slices.next !== null}<button onclick={() => pinned.list.more()}
-          >Read next evidence slice</button
-        >{/if}{/if}
+      />{#if slices.next !== null}<button onclick={() => pinned.list.more()}>
+          Read next evidence slice
+        </button>{/if}{/if}
     {#if slices.error}<ErrorMessage error={slices.error} />{/if}
     <section aria-label="History">
       <h4>History</h4>
@@ -290,9 +293,9 @@
           {entry}
         />{/each}
       {#if pages.loading}<p class="muted">Reading the history…</p>{/if}
-      <button disabled={busy || !history.available()} onclick={() => history.read()}
-        >{history.started ? 'Load earlier finding history' : 'Read finding history'}</button
-      >
+      <button disabled={busy || !history.available()} onclick={() => history.read()}>
+        {history.started ? 'Load earlier finding history' : 'Read finding history'}
+      </button>
       {#if pages.error}<ErrorMessage error={pages.error} />{/if}
     </section>
     <details
@@ -323,53 +326,57 @@
         <p>
           Based on finding revision {draft.expected}. {#if draft.expected !== finding.revision}<button
               onclick={() => (draft.expected = finding.revision)}
-              >Use current finding revision</button
-            > Your draft is retained.{/if}
+            >
+              Use current finding revision
+            </button> Your draft is retained.{/if}
         </p>
-        <label
-          >Decision <select bind:value={draft.action}
-            >{#each allowed as item (item.action)}<option value={item.action}>{item.label}</option
-              >{/each}{#if !allowedNow}<option value={draft.action} disabled
-                >{draft.action} (kept, not allowed now)</option
-              >{/if}</select
-          ></label
-        >
+        <label>
+          Decision <select bind:value={draft.action}>
+            {#each allowed as item (item.action)}<option value={item.action}>
+                {item.label}
+              </option>{/each}{#if !allowedNow}<option value={draft.action} disabled>
+                {draft.action} (kept, not allowed now)
+              </option>{/if}
+          </select>
+        </label>
         {#if !allowedNow}<p role="status">
             Your kept decision, {draft.action}, is not allowed while the finding is {finding.status}.
             Choose another decision to save.
           </p>{/if}
-        <label
-          >Explanation<textarea
+        <label>
+          Explanation<textarea
             aria-label={`Finding response ${finding.finding_id}`}
             rows="4"
             maxlength="8192"
-            bind:value={draft.explanation}></textarea></label
-        >
+            bind:value={draft.explanation}></textarea>
+        </label>
         <HiddenBanner text={draft.explanation} />
-        {#if draft.action === 'set:superseded'}<label
-            >Successor finding (optional; the server checks it is a finding of this session)<input
+        {#if draft.action === 'set:superseded'}<label>
+            Successor finding (optional; the server checks it is a finding of this session)<input
               aria-label="Successor finding"
               bind:value={draft.successor}
               placeholder="finding-…"
-            /></label
-          >{/if}
-        {#if draft.action === 'fix'}<label
-            >Changed document revisions<input
+            />
+          </label>{/if}
+        {#if draft.action === 'fix'}<label>
+            Changed document revisions<input
               aria-label="Changed document revisions"
               bind:value={draft.references}
               placeholder="doc-…:2 doc-…:3"
-            /></label
-          >{/if}
-        <button disabled={!draft.explanation.trim() || !allowedNow} onclick={respond}
-          >Save user response</button
-        ><button
+            />
+          </label>{/if}
+        <button disabled={!draft.explanation.trim() || !allowedNow} onclick={respond}>
+          Save user response
+        </button><button
           onclick={() => {
             draft.explanation = '';
             draft.references = '';
             draft.successor = '';
             findingDrafts.clear(key);
-          }}>Discard response draft</button
+          }}
         >
+          Discard response draft
+        </button>
       </fieldset>
     </details>
     {#if !persisted}<p role="alert">

@@ -241,6 +241,8 @@ def normalize_newlines(text: str) -> str:
 
 class _Builder:
     def __init__(self, text: str) -> None:
+        # ``parse`` makes the line breaks ``\n`` first, as the parser package does, so
+        # that this table of line starts holds every line the parser counted.
         self.text = text
         starts = [0]
         starts.extend(index + 1 for index, character in enumerate(text) if character == "\n")
@@ -455,8 +457,16 @@ def _attrs(token: Token, kind: str) -> dict[str, object]:
 
 
 def parse(text: str, *, documents: bool = True, profile: str = PROFILE) -> Parsed:
-    """The blocks and spans of ``text``, which must already have ``\\n`` line breaks."""
+    """The blocks and spans of ``text``.
+
+    Its line breaks are made ``\\n`` first, as the parser package makes its own before it
+    reads anything: the positions it records are then into this text. A document's text
+    has them made when it is saved, but a comment's body keeps the line ends it was sent,
+    and a lone carriage return among them left every position after it one line and one
+    character out, which raised an ``IndexError`` or cut a block's text in the wrong place.
+    """
     check_text(text)
+    text = normalize_newlines(text)
     builder = _Builder(text)
     stack: list[int] = []
     in_table = 0

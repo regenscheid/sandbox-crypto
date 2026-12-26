@@ -14,6 +14,9 @@ dependencies:
   # At the `sage` metapackage's constraints (see below).
   - ipykernel >=7.2.0,<8
   - jupyter_client >=8.8.0,<9
+  # Only the Jupyter packages need tornado. It is named for its security fixes: 6.6.1 has
+  # CVE-2026-126347's, 6.6.2 three more advisories'. A solve cannot go below them.
+  - tornado >=6.6.2
   - pip
   # SageMath with its sagemath kernelspec, and the libraries named in D46. Not the `sage`
   # metapackage, which adds only these and Jmol, a Java viewer for 3D plots that brings a

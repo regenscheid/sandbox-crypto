@@ -27,9 +27,9 @@
 <tr class:deleted={entry.deleted}>
   <td class="path">
     {#if linked}
-      <a href={pdfHref(projectId, entry.artifact_id, entry.revision, entry.sha256)}
-        ><bdi>{entry.path}</bdi></a
-      >
+      <a href={pdfHref(projectId, entry.artifact_id, entry.revision, entry.sha256)}>
+        <bdi>{entry.path}</bdi>
+      </a>
     {:else}
       <bdi>{entry.path}</bdi>
     {/if}

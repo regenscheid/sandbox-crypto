@@ -18,17 +18,17 @@
 <span class="figure-chart" role="figure">
   {#if chart.broken.length}
     <span class="problem">
-      Not drawn: {#each chart.broken as item, index (index)}{index ? '; ' : ''}<bdi
-          >{visible(item.path)}</bdi
-        >
+      Not drawn: {#each chart.broken as item, index (index)}{index ? '; ' : ''}<bdi>
+          {visible(item.path)}
+        </bdi>
         ({item.reason}){/each}.
     </span>
   {:else if drawing}
     <FigureFrame {projectId} chart={{ source: chart.source, data: chart.data }} alt="Chart" />
   {:else}
-    <button type="button" aria-expanded="false" onclick={() => (drawing = true)}
-      >Draw this chart</button
-    >
+    <button type="button" aria-expanded="false" onclick={() => (drawing = true)}>
+      Draw this chart
+    </button>
   {/if}
   {#if chart.check}
     {@const check = chart.check}

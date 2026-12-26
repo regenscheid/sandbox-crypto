@@ -15,6 +15,10 @@ from .errors import WorkerError
 from .settings import SettingsError, load_settings
 from .state_lock import StateLock
 
+SUBDIRECTORY = (
+    "the workspace is a directory of its claim (OpenShell 0.1.13 and later), not its root"
+)
+
 
 def parser(command: argparse.ArgumentParser) -> None:
     """Register the operator-only CLI without adding any worker or agent API."""
@@ -26,6 +30,7 @@ def parser(command: argparse.ArgumentParser) -> None:
     command.add_argument(
         "--workspace", type=Path, help="complete source root or new restore directory"
     )
+    command.add_argument("--subdirectory", action="store_true", help=SUBDIRECTORY)
     command.add_argument("--storage", type=Path, help="private S3 destination settings; no keys")
     command.add_argument("--manifest", help="exact expected SHA-256 of a fetch manifest")
     command.add_argument(
@@ -69,6 +74,7 @@ def run(args: argparse.Namespace) -> int:
                 args.checkpoint,
                 args.workspace,
                 args.exclusive_offline_mount,
+                subdirectory=args.subdirectory,
             )
         )
     except (SettingsError, WorkerError, OSError, ValueError, sqlite3.Error) as error:

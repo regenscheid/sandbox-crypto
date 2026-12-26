@@ -17,10 +17,11 @@ text is kept as it is.
 Macros are passed to KaTeX, which expands them as it renders, and a few short ones that
 use one another can expand into a great many characters. So a macro is left out, with a
 warning, when its definition defines another (as ``\\def`` does), uses one of its
-arguments more than once (which would let it multiply what it is given), expands into
-itself, or expands to more than ``MAX_EXPANDED`` characters with the macros it uses
-expanded too. The browser checks the same as it renders, and bounds what each formula's
-macros expand to in all (web/workspace/src/lib/macros.ts).
+arguments more than once (which would let it multiply what it is given), has a command
+that KaTeX runs only when trusted (as ``\\href``), expands into itself, or expands to more
+than ``MAX_EXPANDED`` characters with the macros it uses expanded too. The browser checks
+the same as it renders, and bounds what each formula's macros expand to in all
+(web/workspace/src/lib/macros.ts).
 """
 
 from __future__ import annotations
@@ -65,14 +66,42 @@ _DEFINITIONS: Final = frozenset(
 )
 """Commands that define macros, as the browser refuses them in a formula."""
 
+_TRUSTED_ONLY: Final = frozenset(
+    {
+        "\\href",
+        "\\url",
+        "\\includegraphics",
+        "\\htmlClass",
+        "\\htmlId",
+        "\\htmlStyle",
+        "\\htmlData",
+    }
+)
+"""Commands KaTeX runs only when trusted, which the browser never does. In a formula that
+uses a macro with one, KaTeX could define macros that the browser's check does not see
+(web/workspace/src/lib/texDefinitions.ts)."""
+
 
 class NoAliases(yaml.SafeLoader):
-    """The safe loader, refusing aliases."""
+    """The safe loader, refusing aliases. What it raises for a value it makes is a
+    ``YAMLError`` or a ``ValueError``, not whatever its reading ran into. Its scanner
+    raises on its own, before any value is made, and on Python 3.12 an ``OverflowError``
+    for an escape past a C int (``"\\UFFFFFFFF"``), so every caller catches that too."""
 
     def compose_node(self, parent: Any, index: Any) -> Any:
         if self.check_event(yaml.AliasEvent):
             raise yaml.YAMLError("aliases are not allowed in front matter")
         return super().compose_node(parent, index)
+
+    def construct_object(self, node: Any, deep: bool = False) -> Any:
+        try:
+            value: object = cast(Any, super()).construct_object(node, deep=deep)
+        except (ArithmeticError, AttributeError, LookupError) as exc:  # as for !!int ""
+            kind = node.tag.rpartition(":")[2]
+            raise yaml.YAMLError(f"a value cannot be read as {kind}") from exc
+        if isinstance(value, int):
+            str(value)  # refuses one in hexadecimal as long as it refuses one in decimal
+        return value
 
 
 @dataclass(frozen=True)
@@ -92,7 +121,7 @@ def read_front_matter(content: str) -> FrontMatter:
         )
     try:
         data: object = yaml.load(content, Loader=NoAliases)  # noqa: S506 - a safe loader
-    except (yaml.YAMLError, RecursionError, ValueError) as exc:
+    except (yaml.YAMLError, RecursionError, ValueError, OverflowError) as exc:
         return FrontMatter(problems=(f"the front matter is not YAML: {str(exc)[:200]}",))
     if data is None:
         return FrontMatter()
@@ -135,11 +164,14 @@ def bounded_macros(macros: dict[str, str], problems: list[str]) -> dict[str, str
     """The macros without those that define others or expand without bound."""
     kept: dict[str, str] = {}
     for name, body in macros.items():
-        defines = next(
-            (found[0] for found in _CONTROL.finditer(body) if found[0] in _DEFINITIONS), None
-        )
+        commands = [found[0] for found in _CONTROL.finditer(body)]
+        defines = next((command for command in commands if command in _DEFINITIONS), None)
         if defines is not None:
             problems.append(f"macro {name} defines another ({defines}): it is left out")
+            continue
+        trusted = next((command for command in commands if command in _TRUSTED_ONLY), None)
+        if trusted is not None:
+            problems.append(f"macro {name} uses {trusted}, which is off here: it is left out")
             continue
         arguments = [found[1] for found in _ARGUMENT.finditer(body.replace("##", ""))]
         repeated = next((number for number in arguments if arguments.count(number) > 1), None)

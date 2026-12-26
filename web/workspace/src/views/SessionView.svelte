@@ -26,6 +26,7 @@
   import SessionContext from './SessionContext.svelte';
   import PaneResizer from './PaneResizer.svelte';
   import { initialPoll, Poller, type PollState } from '../lib/poller';
+  import { places } from '../lib/places';
   import { parseRoute, projectHref, type Route } from '../lib/router';
   import FindingView from './FindingView.svelte';
   import RunEventsView from './RunEventsView.svelte';
@@ -66,24 +67,24 @@
     | 'documents'
     | 'artifacts'
     | 'activity';
+  /** What the pane showed when the user left, for Back and Forward. */
+  const left = places.kept<{ panel: Panel | null; view: string | null }>('pane');
   let panel = $state<Panel | null>(
     untrack(() =>
-      agentId
-        ? 'agents'
-        : reviewId
-          ? 'reviews'
-          : openPanel
-            ? openPanel
-            : window.innerWidth > 1120
-              ? 'plan'
-              : null,
+      left
+        ? left.panel
+        : agentId
+          ? 'agents'
+          : reviewId
+            ? 'reviews'
+            : openPanel
+              ? openPanel
+              : window.innerWidth > 1120
+                ? 'plan'
+                : null,
     ),
   );
-  let visited = $state<Panel[]>(
-    untrack(() =>
-      agentId ? ['agents'] : reviewId ? ['reviews'] : openPanel ? [openPanel] : ['plan'],
-    ),
-  );
+  let visited = $state<Panel[]>(untrack(() => [panel ?? 'plan']));
   /** The delegation whose card the Agents panel opens: a link's, or a chat block's. */
   let focusAgent = $state<string | null>(untrack(() => agentId));
   const browserScope = untrack(() => `session-browser:${projectId}:${sessionId}`);
@@ -110,8 +111,15 @@
    * views their pages show, narrower (the owner's decision of 2026-12-15). Back returns to
    * the one before, then to the tab. */
   type PaneView = { route: Extract<Route, { view: 'run' } | { view: 'finding' }>; href: string };
-  let paneView = $state<PaneView | null>(null);
+  /** The view an address opens in the pane; null for any other address. */
+  function paneViewOf(href: string): PaneView | null {
+    const route = parseRoute(href);
+    if (route.view !== 'run' && route.view !== 'finding') return null;
+    return route.project === projectId && route.session === sessionId ? { route, href } : null;
+  }
+  let paneView = $state<PaneView | null>(untrack(() => paneViewOf(left?.view ?? '')));
   let paneBack = $state<PaneView[]>([]);
+  $effect(() => places.keep('pane', () => ({ panel, view: paneView?.href ?? null })));
   const paneOpen = $derived(panel !== null || paneView !== null);
   function openInPane(next: PaneView) {
     if (paneView && paneView.href !== next.href) paneBack = [...paneBack, paneView];
@@ -127,13 +135,10 @@
     if (event.defaultPrevented || event.button !== 0) return;
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     const link = event.target instanceof Element ? event.target.closest('a[href^="#/"]') : null;
-    const href = link?.getAttribute('href');
-    if (!href) return;
-    const route = parseRoute(href);
-    if (route.view !== 'run' && route.view !== 'finding') return;
-    if (route.project !== projectId || route.session !== sessionId) return;
+    const next = paneViewOf(link?.getAttribute('href') ?? '');
+    if (!next) return;
     event.preventDefault();
-    openInPane({ route, href });
+    openInPane(next);
   }
   let columns = $state<HTMLElement | null>(null);
   $effect(() => {
@@ -269,20 +274,26 @@
       class="status-pill tone-{status.tone}"
       title="Show the session's agents"
       onclick={() => show('agents')}
-      ><span class="status-dot" aria-hidden="true"></span><strong>{status.label}</strong
-      >{#if status.detail}<span>· {status.detail}</span>{/if}</button
     >
+      <span class="status-dot" aria-hidden="true"></span><strong>
+        {status.label}
+      </strong>{#if status.detail}<span>· {status.detail}</span>{/if}
+    </button>
     {#if stoppable}<button
         type="button"
         disabled={acting.busy}
         title="Stop the session's research: its run, a queued Resume and any automatic retry, and research that waits for the model service; its background jobs keep running, and a run started from the command line stops only there"
-        onclick={stop}>Stop</button
-      >{:else if status.tone === 'stopped'}<button
+        onclick={stop}
+      >
+        Stop
+      </button>{:else if status.tone === 'stopped'}<button
         type="button"
         class="primary-button"
         disabled={acting.busy}
-        onclick={resume}>Resume</button
-      >{/if}
+        onclick={resume}
+      >
+        Resume
+      </button>{/if}
     <div class="research-actions" aria-label="Research views">
       {#each tabs as tab (tab.id)}<button
           data-panel={tab.id}
@@ -290,8 +301,9 @@
           aria-pressed={panel === tab.id && paneView === null}
           aria-controls="research-pane"
           onclick={() => choose(tab.id)}
-          >{tab.label}{#if tab.badge}<span class="tab-badge">{tab.badge}</span>{/if}</button
-        >{/each}
+        >
+          {tab.label}{#if tab.badge}<span class="tab-badge">{tab.badge}</span>{/if}
+        </button>{/each}
     </div>
     {#if acting.error}<ErrorMessage error={acting.error} />{/if}
   </header>
@@ -336,20 +348,30 @@
             class="icon-button"
             aria-label="Back"
             title={paneBack.length ? 'Back' : 'Back to the tab'}
-            onclick={backInPane}>←</button
-          ><span class="eyebrow"
-            >{paneView.route.view === 'run' ? 'Transcript' : 'Review finding'}</span
-          ><a class="pane-page-link" href={paneView.href}>Open as page ↗</a>{:else}<span
-            class="eyebrow">{tabs.find((tab) => tab.id === panel)?.label}</span
-          >{/if}
+            onclick={backInPane}
+          >
+            ←
+          </button><span class="eyebrow">
+            {paneView.route.view === 'run' ? 'Transcript' : 'Review finding'}
+          </span><a class="pane-page-link" href={paneView.href}>Open as page ↗</a>{:else}<span
+            class="eyebrow"
+          >
+            {tabs.find((tab) => tab.id === panel)?.label}
+          </span>{/if}
         {#if !narrow}<button
             class="pane-expand"
             title="Expand to half the window"
             aria-label="Expand research pane to half the window"
-            onclick={() => (width = maxWidth)}>↔</button
-          >{/if}<button class="icon-button" aria-label="Close research pane" onclick={closePane}
-          >×</button
+            onclick={() => (width = maxWidth)}
+          >
+            ↔
+          </button>{/if}<button
+          class="icon-button"
+          aria-label="Close research pane"
+          onclick={closePane}
         >
+          ×
+        </button>
       </div>
       <div class="pane-content">
         {#if paneView}
@@ -398,20 +420,22 @@
               <div hidden={panel !== 'activity'}>
                 <h2>Activity log</h2>
                 <p class="muted">Every event of every run, for when you need the detail.</p>
-                <label
-                  >Activity source <select bind:value={activityCategory}
-                    ><option value="all">All sources</option><option value="runs">Run events</option
-                    ><option value="folds">Fold proposals</option></select
-                  ></label
-                >
-                <label
-                  >Selected run <select bind:value={activityRun}
-                    ><option value="">Choose a run</option
-                    >{#each detail.runs as run (run.name)}<option value={run.name}
-                        >{run.name}</option
-                      >{/each}</select
-                  ></label
-                >
+                <label>
+                  Activity source <select bind:value={activityCategory}>
+                    <option value="all">All sources</option><option value="runs">
+                      Run events
+                    </option><option value="folds">Fold proposals</option>
+                  </select>
+                </label>
+                <label>
+                  Selected run <select bind:value={activityRun}>
+                    <option value="">
+                      Choose a run
+                    </option>{#each detail.runs as run (run.name)}<option value={run.name}>
+                        {run.name}
+                      </option>{/each}
+                  </select>
+                </label>
                 {#if activityRun}<div hidden={!['all', 'runs'].includes(activityCategory)}>
                     {#key activityRun}<AgentActivity
                         {projectId}

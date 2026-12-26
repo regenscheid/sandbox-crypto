@@ -602,39 +602,43 @@
   {#if open}
     <div class="editor-head">
       <div class="editor-title">
-        <strong
-          >{block === null
+        <strong>
+          {block === null
             ? 'Editing the whole document'
-            : `Editing ${editedBlock ? `a ${editedBlock.kind}` : `block ${block}`}`}</strong
-        >
-        <span class="muted"
-          >Based on revision {base}. The draft stays in this browser until you save or discard it.</span
-        >
+            : `Editing ${editedBlock ? `a ${editedBlock.kind}` : `block ${block}`}`}
+        </strong>
+        <span class="muted">
+          Based on revision {base}. The draft stays in this browser until you save or discard it.
+        </span>
       </div>
-      {#if block !== null}<button type="button" class="link-button" onclick={wholeSource}
-          >Edit the whole document instead</button
-        >{/if}
-      <label class="reason"
-        ><span class="sr-only">Reason</span><input
+      {#if block !== null}<button type="button" class="link-button" onclick={wholeSource}>
+          Edit the whole document instead
+        </button>{/if}
+      <label class="reason">
+        <span class="sr-only">Reason</span><input
           bind:value={reason}
           disabled={busy}
           maxlength="1000"
           placeholder="What changed? (optional)"
-        /></label
-      >
+        />
+      </label>
       <button
         type="button"
         disabled={busy || untouched}
         title={untouched ? 'Nothing to discard: no unsaved changes' : 'Throw away unsaved changes'}
-        onclick={discard}>Discard</button
+        onclick={discard}
       >
+        Discard
+      </button>
       <button
         type="button"
         class="primary-button"
         disabled={busy || untouched}
         title={untouched ? 'Nothing to save: no unsaved changes' : undefined}
-        onclick={save}>{busy ? 'Saving…' : 'Save'}</button
+        onclick={save}
       >
+        {busy ? 'Saving…' : 'Save'}
+      </button>
     </div>
     {#if !persisted}<p role="alert">
         Browser storage is unavailable. Keep this tab open or copy your draft before closing it.
@@ -646,8 +650,10 @@
             type="button"
             aria-pressed={view === item}
             disabled={refusal !== null && (item === 'rich' || item === 'split')}
-            onclick={() => choose(item)}>{item.charAt(0).toUpperCase()}{item.slice(1)}</button
+            onclick={() => choose(item)}
           >
+            {item.charAt(0).toUpperCase()}{item.slice(1)}
+          </button>
         {/each}
       </div>
       <div class="formats" role="toolbar" aria-label="Formatting">
@@ -659,8 +665,10 @@
             {title}
             disabled={busy || (target === 'rich' && rich === null)}
             onmousedown={(event) => event.preventDefault()}
-            onclick={() => format(name)}>{label}</button
+            onclick={() => format(name)}
           >
+            {label}
+          </button>
         {/each}
         <button
           type="button"
@@ -668,12 +676,14 @@
           aria-expanded={equation !== null}
           disabled={busy || (target === 'rich' && rich === null)}
           onmousedown={(event) => event.preventDefault()}
-          onclick={() => (equation ? closeEquation() : editEquation())}>∑ Equation</button
+          onclick={() => (equation ? closeEquation() : editEquation())}
         >
+          ∑ Equation
+        </button>
       </div>
-      {#if view === 'split'}<span class="muted format-target"
-          >Formats the {side === 'rich' ? 'document' : 'Markdown'} side</span
-        >{/if}
+      {#if view === 'split'}<span class="muted format-target">
+          Formats the {side === 'rich' ? 'document' : 'Markdown'} side
+        </span>{/if}
     </div>
     {#if equation && !equationAt}{@render equationForm(equation)}{/if}
     {#if refusal !== null && (mode === 'rich' || mode === 'split')}<p role="status" class="muted">
@@ -699,31 +709,31 @@
           applyEquation();
         }}
       >
-        <label class="equation-tex"
-          ><span class="pane-label">LaTeX</span><textarea
+        <label class="equation-tex">
+          <span class="pane-label">LaTeX</span><textarea
             aria-label="LaTeX"
             rows="3"
             spellcheck="false"
             bind:this={equationField}
             onkeydown={escapeEquation}
-            bind:value={shown.tex}></textarea></label
-        >
+            bind:value={shown.tex}></textarea>
+        </label>
         <div class="equation-side">
-          <label
-            ><span class="pane-label">Layout</span><select
+          <label>
+            <span class="pane-label">Layout</span><select
               aria-label="Equation layout"
               bind:value={shown.display}
               onkeydown={escapeEquation}
             >
               <option value={false}>Inline</option>
               <option value={true}>Display</option>
-            </select></label
-          >
+            </select>
+          </label>
           <div class="equation-actions">
             <button type="button" onclick={closeEquation}>Cancel</button>
-            <button type="submit" class="primary-button" disabled={equationProblem !== null}
-              >{shown.fresh ? 'Insert' : 'Apply'}</button
-            >
+            <button type="submit" class="primary-button" disabled={equationProblem !== null}>
+              {shown.fresh ? 'Insert' : 'Apply'}
+            </button>
           </div>
         </div>
         <div class="equation-preview document" aria-label="Equation preview">
@@ -761,27 +771,30 @@
                 disabled={busy}
                 onmousedown={(event) => event.preventDefault()}
                 onclick={() => void commentOn(false)}
-                >{pristine ? 'Comment' : 'Save and comment'}</button
-              ><button
+              >
+                {pristine ? 'Comment' : 'Save and comment'}
+              </button><button
                 type="button"
                 disabled={busy}
                 onmousedown={(event) => event.preventDefault()}
-                onclick={() => void commentOn(true)}>Ask the agent</button
+                onclick={() => void commentOn(true)}
               >
+                Ask the agent
+              </button>
             </div>
           {/if}
         </div>
       </div>
-      <label class="write-pane" hidden={!showsSource}
-        ><span class="pane-label">Markdown</span><textarea
+      <label class="write-pane" hidden={!showsSource}>
+        <span class="pane-label">Markdown</span><textarea
           aria-label="Markdown draft"
           bind:this={field}
           bind:value={text}
           disabled={busy}
           rows={block === null ? 24 : 10}
           spellcheck="false"
-          onfocus={() => (side = 'source')}></textarea></label
-      >
+          onfocus={() => (side = 'source')}></textarea>
+      </label>
     </div>
     <HiddenBanner {text} />
     {#if result}
@@ -798,11 +811,11 @@
             <summary>Current revision {current.revision.number}</summary>
             <pre>{visible(current.text)}</pre>
           </details>{/if}
-        <button disabled={busy} onclick={resolve}
-          >{block === null
+        <button disabled={busy} onclick={resolve}>
+          {block === null
             ? 'Start resolution from current revision'
-            : 'Use current revision as base for this block'}</button
-        >
+            : 'Use current revision as base for this block'}
+        </button>
       </div>
     {/if}
     {#if retained}<details open>
@@ -814,9 +827,9 @@
       </details>{/if}
   {:else if confirming}
     {#if confirming.action === 'promote'}
-      <label class="project-name"
-        >Name in the project <input bind:value={projectName} maxlength="64" /></label
-      >
+      <label class="project-name">
+        Name in the project <input bind:value={projectName} maxlength="64" />
+      </label>
     {:else}
       <p>
         Restoring this revision appends its text and original block IDs after revision {found

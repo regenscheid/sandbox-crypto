@@ -95,8 +95,9 @@
       <span class="ledger-list-title">{entry.title}</span>
       <span class="ledger-list-row-bottom muted">
         <StandingBadge {projectId} standing={entry.standing} tags={entryTags(entry)} />
-        {#if entry.open_flags > 0}<span class="flagged">{openFlagsText(entry.open_flags)}</span
-          >{/if}
+        {#if entry.open_flags > 0}<span class="flagged">
+            {openFlagsText(entry.open_flags)}
+          </span>{/if}
         {#if entry.asserted_only}<span>asserted only</span>{/if}
         <span>r{entry.revision} · {formatTime(entry.updated)}</span>
       </span>
@@ -112,9 +113,9 @@
   {#if pages[item]?.error}
     <strong>{statusText(item)}</strong>
     <ErrorMessage error={pages[item].error} />
-    <button type="button" onclick={() => load(item, pages[item]?.next ?? null, generation)}
-      >Retry {statusText(item)}</button
-    >
+    <button type="button" onclick={() => load(item, pages[item]?.next ?? null, generation)}>
+      Retry {statusText(item)}
+    </button>
   {/if}
 {/each}
 {#if unfinished.length}
@@ -127,6 +128,8 @@
         const next = pages[item]?.next;
         if (next) void load(item, next, epoch);
       }
-    }}>Load more entries</button
+    }}
   >
+    Load more entries
+  </button>
 {/if}

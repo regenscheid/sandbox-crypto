@@ -61,10 +61,22 @@ TARGET = "e-restored"
 TARGET_SANDBOX = "ss-restore-target"
 
 
-def kept_checkpoint(tmp_path: Path, settings: Settings) -> tuple[str, Path]:
+def private(root: Path) -> Path:
+    """The workspace as OpenShell 0.1.13 and later make it: a directory of its claim that
+    only the sandbox's user may enter, with no sentinel."""
+    (root / ".openshell-initialized").unlink()
+    root.chmod(0o700)
+    return root
+
+
+def kept_checkpoint(
+    tmp_path: Path, settings: Settings, *, subdirectory: bool = False
+) -> tuple[str, Path]:
     """A kept checkpoint of a workspace with nested modes, a hardlink and a symlink."""
     plan = planned(settings)
     root = workspace(tmp_path / "source")
+    if subdirectory:
+        private(root)
     (root / "research" / "private").mkdir(mode=0o750)
     (root / "research" / "private" / "key.txt").write_text("test-only data")
     (root / "research" / "private" / "key.txt").chmod(0o600)
@@ -74,7 +86,9 @@ def kept_checkpoint(tmp_path: Path, settings: Settings) -> tuple[str, Path]:
     (root / "research" / "tool").chmod(0o4755)  # set-user-ID is never restored
     (root / ".sandbox-science-prefix").mkdir()
     (root / ".sandbox-science-prefix" / ".sandbox-science-prefix-id").write_text("prefix-test")
-    identity, _, _ = capture_upload(root, plan.source, UPLOAD, plan.capture)
+    identity, _, _ = capture_upload(
+        root, plan.source, UPLOAD, plan.capture, subdirectory=subdirectory
+    )
     verify(settings, plan.checkpoint_id, identity, UPLOAD, "upload", "test-operator")
     checkpoint_remote.promote(UPLOAD, KEPT, identity)
     verify(settings, plan.checkpoint_id, identity, KEPT, "kept", "test-operator")
@@ -396,6 +410,36 @@ def test_the_job_refuses_a_volume_that_is_not_a_fresh_seed(tmp_path, garage, ret
         checkpoint_restore.write(bare, plan, KEPT)
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_a_directory_of_a_claim_takes_a_checkpoint_of_either_layout(
+    tmp_path, garage, retained, stopped, nested
+):
+    """The sentinel of a sandbox made by OpenShell 0.1.12 comes back as a file like any
+    other."""
+    identity, original = kept_checkpoint(tmp_path, retained, subdirectory=nested)
+    plan = restore_plan(retained, identity)
+    volume = private(seeded(tmp_path / "target"))
+    with pytest.raises(ValueError, match="not an initialized workspace"):
+        checkpoint_restore.write(volume, plan, KEPT)  # not told that it is a directory
+    assert (volume / "image-docs").exists()  # nothing was removed
+    tree, _ = checkpoint_restore.write(volume, plan, KEPT, subdirectory=True)
+    assert tree == describe(volume) == describe(original) == plan.tree_sha256
+    assert (volume / ".openshell-initialized").exists() is not nested
+    assert stat.S_IMODE(volume.stat().st_mode) == 0o700
+
+
+def test_a_claims_root_takes_no_checkpoint_without_openshells_sentinel(
+    tmp_path, garage, retained, stopped
+):
+    """OpenShell 0.1.12 would copy the image's files over the restored ones at the next
+    start, and fail: the restore fails first, and its target never starts."""
+    identity, _ = kept_checkpoint(tmp_path, retained, subdirectory=True)
+    plan = restore_plan(retained, identity)
+    with pytest.raises(FileNotFoundError, match="openshell-initialized"):
+        checkpoint_restore.write(seeded(tmp_path / "target"), plan, KEPT)
+    assert blocked(retained)
+
+
 def test_a_restore_needs_a_kept_checkpoint_intact_in_the_kept_bucket(
     tmp_path, garage, retained, stopped
 ):
@@ -549,6 +593,37 @@ def test_the_restore_job_command_reads_its_plan_and_storage_from_its_environment
     assert tree == describe(original)
     assert log.read_text() == f"restore_tree={tree} restore_attempt={nonce}\n"
     assert f"restore_id={plan.restore_id}" in line
+
+
+def test_both_jobs_commands_are_told_of_a_directory_of_the_claim(
+    tmp_path, garage, retained, stopped, monkeypatch, capsys
+):
+    plan = planned(retained)
+    monkeypatch.setattr(checkpoint_jobs_cli, "TERMINATION_LOG", tmp_path / "termination-log")
+    monkeypatch.setenv(checkpoint_jobs_cli.PLAN_VARIABLE, plan.model_dump_json())
+    monkeypatch.setenv(checkpoint_jobs_cli.STORAGE_VARIABLE, UPLOAD.model_dump_json())
+    original = private(workspace(tmp_path / "source"))
+    capture = ["checkpoint", "capture-upload", "--workspace", str(original)]
+    assert main(capture) == 1
+    assert "openshell-initialized" in capsys.readouterr().err
+    assert not garage.objects  # refused before anything was sent
+    assert main([*capture, "--subdirectory"]) == 0
+    line = capsys.readouterr().out.splitlines()[0]
+    identity = line.split()[0].removeprefix("checkpoint_manifest=")
+    verify(retained, plan.checkpoint_id, identity, UPLOAD, "upload", "op")
+    checkpoint_remote.promote(UPLOAD, KEPT, identity)
+    verify(retained, plan.checkpoint_id, identity, KEPT, "kept", "op")
+    restore = restore_plan(retained, identity)
+    nonce = attempted(retained, restore.restore_id, "op")
+    monkeypatch.setenv(checkpoint_jobs_cli.RESTORE_VARIABLE, restore.model_dump_json())
+    monkeypatch.setenv(checkpoint_jobs_cli.STORAGE_VARIABLE, KEPT.model_dump_json())
+    monkeypatch.setenv(checkpoint_jobs_cli.ATTEMPT_VARIABLE, nonce)
+    volume = private(seeded(tmp_path / "target"))
+    write = ["checkpoint", "restore-write", "--workspace", str(volume)]
+    assert main(write) == 1
+    assert "not an initialized workspace" in capsys.readouterr().err
+    assert main([*write, "--subdirectory"]) == 0
+    assert f"restore_tree={describe(original)} restore_attempt={nonce}" in capsys.readouterr().out
 
 
 def test_the_restore_commands_name_who_asks(tmp_path, garage, retained, stopped, capsys):
@@ -998,6 +1073,47 @@ def test_the_job_accepts_a_root_it_owns_or_writes_through_its_fs_group(uid, gid,
 def test_the_job_refuses_any_other_root(uid, gid, mode, message):
     with pytest.raises(ValueError, match=message):
         checkpoint_restore.check_root(root_info(uid, gid, mode), SANDBOX_UID, FS_GROUP)
+
+
+def test_a_directory_of_the_claim_belongs_to_the_sandbox_user():
+    """The kubelet makes a missing ``subPath`` for root, with the claim's group and mode: a
+    claim's root that is like that is accepted, a directory in it is not OpenShell's."""
+
+    def check(uid: int, mode: int) -> None:
+        info = root_info(uid, FS_GROUP, mode)
+        checkpoint_restore.check_root(info, SANDBOX_UID, FS_GROUP, subdirectory=True)
+
+    check(SANDBOX_UID, 0o700)
+    with pytest.raises(ValueError, match="OpenShell did not make it"):
+        check(0, 0o2775)
+    with pytest.raises(ValueError, match="run_as_user"):
+        check(1000, 0o700)
+
+
+def test_the_job_refuses_a_root_owned_directory_of_a_claim(
+    tmp_path, garage, retained, stopped, monkeypatch
+):
+    """The same case through ``write``, which must tell the check that the workspace is a
+    directory of its claim: the target's first start never finished, so its ``sandbox``
+    directory is missing and the kubelet makes one, owned by root with the claim's group
+    and mode 2775 -- which at a claim's root is just what ``fsGroup`` makes. Taken for a
+    claim's root the restore would report success, and OpenShell 0.1.14 would then refuse
+    to start the sandbox, whose workspace belongs to UID 0."""
+    identity, _ = kept_checkpoint(tmp_path, retained, subdirectory=True)
+    plan = restore_plan(retained, identity)
+    volume = private(seeded(tmp_path / "target"))
+    kubelet = root_info(0, os.getgid(), 0o2775)
+    real = os.stat
+
+    def stat_of(path: Any, **options: Any) -> os.stat_result:
+        own = isinstance(path, str | os.PathLike) and Path(path) == volume
+        return kubelet if own else real(path, **options)
+
+    monkeypatch.setattr(os, "stat", stat_of)
+    with pytest.raises(ValueError, match="OpenShell did not make it"):
+        checkpoint_restore.write(volume, plan, KEPT, subdirectory=True)
+    assert (volume / "image-docs").exists()  # nothing was removed
+    assert not (volume / checkpoint_restore.MARKER).exists()
 
 
 def test_a_root_that_is_no_directory_is_refused():

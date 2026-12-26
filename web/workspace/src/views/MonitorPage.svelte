@@ -110,8 +110,10 @@
       type="button"
       aria-pressed={span === value}
       class:active={span === value}
-      onclick={() => (span = value)}>{label}</button
+      onclick={() => (span = value)}
     >
+      {label}
+    </button>
   {/each}
 </div>
 <PollStatus phase={view.phase} hasData={data !== null} what="The monitor figures are" />
@@ -246,9 +248,9 @@
         <ul class="drift">
           {#each records.drift as item (item.server)}
             <li>
-              <a href={mcpHref(projectId)} onclick={() => classify(item.server)}
-                ><code>{visible(item.server)}</code></a
-              >: its tool list drifted{#if item.at}
+              <a href={mcpHref(projectId)} onclick={() => classify(item.server)}>
+                <code>{visible(item.server)}</code>
+              </a>: its tool list drifted{#if item.at}
                 {formatTime(item.at)}{/if}; its non-read calls ask until it is accepted again in its
               Classification tab.
             </li>
@@ -278,10 +280,9 @@
         <p class="muted">No MCP answer matched an inspection pattern in this window.</p>
       {:else}
         <table>
-          <thead
-            ><tr><th>Server</th><th>Alerts</th><th>Blocked or cut</th><th>Not inspected</th></tr
-            ></thead
-          >
+          <thead>
+            <tr><th>Server</th><th>Alerts</th><th>Blocked or cut</th><th>Not inspected</th></tr>
+          </thead>
           <tbody>
             {#each records.inspection as item (item.server)}
               <tr class="inspection-row">
@@ -351,8 +352,10 @@
     {/if}
     <p class="muted">
       By session, by agent against its soft caps, with the check-ins and loop detections: the <a
-        href={usageHref(projectId)}>Usage</a
-      > page.
+        href={usageHref(projectId)}
+      >
+        Usage
+      </a> page.
     </p>
     {#if data.worker?.child_environments}
       {@const seeding = data.worker.child_environments}
@@ -389,16 +392,16 @@
       {:else}
         <table>
           <thead>
-            <tr
-              ><th>Environment</th><th>Kind</th><th>State</th><th>Declared</th><th>In effect</th
-              ></tr
-            >
+            <tr>
+              <th>Environment</th><th>Kind</th><th>State</th><th>Declared</th><th>In effect</th>
+            </tr>
           </thead>
           <tbody>
             {#each data.worker.environments as item (item.environment_id)}
               <tr class="tier-row">
-                <td><code>{item.environment_id}</code> <span class="muted">{item.profile}</span></td
-                >
+                <td>
+                  <code>{item.environment_id}</code> <span class="muted">{item.profile}</span>
+                </td>
                 <td>{item.kind === 'job' ? `job ${item.job_id ?? ''}` : item.kind}</td>
                 <td>{item.state}</td>
                 <td>{tier(item.declared_tier)}</td>

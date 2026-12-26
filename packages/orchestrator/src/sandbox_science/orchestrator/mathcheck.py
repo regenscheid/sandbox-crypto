@@ -33,7 +33,7 @@ MAX_BATCH = 32
 MAX_TEX = 20_000
 MAX_MACRO_NAME = 100
 MAX_MACRO = 1_000
-ENGINE = "0.18.9"
+ENGINE = "0.19.1"
 OPTIONS = {
     "throwOnError": True,
     "trust": False,

@@ -150,11 +150,11 @@
   {#each items as item, index (item.seq + item.kind)}
     {#if item.kind === 'user' && isContinuation(item.text, item.message, continuations)}
       <!-- The platform's own prompt to go on with an open plan: folded, as steps are. -->
-      <li class="continuation">
+      <li class="continuation" data-seq={item.seq}>
         <details>
-          <summary
-            ><Icon name="chevron" size={14} class="chevron" /><span>Continuation</span></summary
-          >
+          <summary>
+            <Icon name="chevron" size={14} class="chevron" /><span>Continuation</span>
+          </summary>
           <div class="continuation-text">
             <Markdown source={item.text} pins={item.pins} {projectId} />
           </div>
@@ -163,7 +163,7 @@
     {:else if item.kind === 'user'}
       {@const split = splitAttachments(item.text)}
       {@const waits = item.messages.map((id) => held.get(id)).find((one) => one !== undefined)}
-      <li class="bubble user-message" data-messages={item.messages.join(' ')}>
+      <li class="bubble user-message" data-seq={item.seq} data-messages={item.messages.join(' ')}>
         <h3 class="sr-only">You</h3>
         {#if waits}<p class="meta held">
             {messageState(waits, false, others?.(waits.root, waits.message_id) ?? [])}
@@ -176,7 +176,7 @@
         <HiddenBanner text={item.text} links announced={false} />
       </li>
     {:else if item.kind === 'reply'}
-      <li class="assistant-message">
+      <li class="assistant-message" data-seq={item.seq}>
         <h3 class="meta">
           {agents.self}{#if clock(item.at)}&nbsp;· {clock(item.at)}{/if}
         </h3>
@@ -184,7 +184,7 @@
         <HiddenBanner text={item.text} links announced={false} />
       </li>
     {:else if item.kind === 'work'}
-      <li>
+      <li data-seq={item.seq}>
         <WorkGroup
           from={item.from}
           to={item.to}
@@ -207,9 +207,9 @@
           />{/if}
       </li>
     {:else if item.kind === 'background'}
-      <li><BackgroundRow {item} {live} {now} /></li>
+      <li data-seq={item.seq}><BackgroundRow {item} {live} {now} /></li>
     {:else if item.kind === 'findings'}
-      <li>
+      <li data-seq={item.seq}>
         {#if projectId && sessionId}<ul class="finding-rows" aria-label="Reviewer findings">
             {#each item.findings as notice (notice.finding)}<li>
                 <FindingRow
@@ -226,10 +226,12 @@
           </p>{/if}
       </li>
     {:else if item.kind === 'agent-messages'}
-      <li><AgentMessageRow rows={item.rows} at={item.at} {agents} {projectId} {sessionId} /></li>
+      <li data-seq={item.seq}>
+        <AgentMessageRow rows={item.rows} at={item.at} {agents} {projectId} {sessionId} />
+      </li>
     {:else if item.kind === 'child-outcomes'}
       {#each item.delegations as delegation (delegation)}
-        <li>
+        <li data-seq={item.seq}>
           {#if projectId && sessionId}<ChildOutcome
               {projectId}
               {sessionId}
@@ -240,7 +242,7 @@
         </li>
       {/each}
     {:else}
-      <li>
+      <li data-seq={item.seq}>
         <p class="transcript-note" class:problem={item.problem}>
           {item.text}{#if item.message && projectId}
             <a href={messageHref(projectId, item.message)}>Its record</a>{/if}

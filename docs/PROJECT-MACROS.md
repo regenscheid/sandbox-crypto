@@ -44,8 +44,9 @@ errors are classified without echoing the file's contents.
 
 A setting admits at most 200 definitions, 1,000 characters per definition and
 16 KiB of canonical UTF-8 JSON. Definitions must be control-sequence names and
-must satisfy the existing front-matter expansion limits: no nested definitions,
-duplicated arguments, recursion or expansion beyond 2,000 characters. The
+must satisfy the existing front-matter limits: no nested definitions, duplicated
+arguments, commands that KaTeX runs only when trusted (as `\href`), recursion or
+expansion beyond 2,000 characters. The
 effective document/project combination is checked again; document definitions
 win, with explicit warnings for excluded project definitions or unsafe combined
 expansion. Ordinary document edits retain the existing front-matter warning

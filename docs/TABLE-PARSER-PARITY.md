@@ -2,10 +2,20 @@
 
 New parses use `ss-markdown-2`. Its table rule is a port of the pinned
 markdown-it-py 4.2.0 rule with JavaScript's `String.prototype.trim` at row and cell
-boundaries, matching the browser's pinned markdown-it 15.0.3. The port retains
+boundaries, matching the browser's pinned markdown-it 15.1.1. The port retains
 upstream line maps, alignment, escaped pipes, termination rules and the limit of
-65,536 autocompleted empty cells. Both upstream MIT notices are retained in
+65,536 autocompleted empty cells for each table. Both upstream MIT notices are
+retained in
 [table_rule.py](../packages/orchestrator/src/sandbox_science/orchestrator/documents/table_rule.py).
+
+That limit is the one part of the rule that differs in the browser. There,
+100,000 cells may be filled in for the short rows of all of a document's tables
+together, and a row with too many cells does not lower the count, which it does in
+the port. A table that reaches its side's limit ends at that row. Only a text made
+to do so gets there: a table of 250 columns needs more than 260 rows of one cell.
+The two sides can then read different blocks from that table on, and the browser
+gives those no ID and says so (LD-9). The server keeps its limit, because saved
+`ss-markdown-2` maps were made with it.
 
 JavaScript trims U+FEFF, which Python does not trim. Python trims U+001C through
 U+001F and U+0085, which JavaScript does not trim. These differences could make one
@@ -53,12 +63,18 @@ offsets; the browser pins the same blocks and TeX, including historical mismatch
 protection.
 
 A deterministic differential test runs the actual pinned browser and server
-parsers over those 52 cases and 1,024 generated whole documents (1,076 total). It compares every
+parsers over those 52 cases, 1,024 generated whole documents with tables and 1,024
+with references and their definitions (2,100 total). It compares every
 block's kind, parent, depth, lines, own text, first offsets and source extent, every
-formula's kind and TeX, formula delimiter/source offsets in the generated corpus,
+formula's kind and TeX, every link's and image's address and title, formula
+delimiter/source offsets in the generated tables,
 and browser attachment of server block/math IDs. It includes Unicode row/cell
-edges, lists, quotes, theorem containers, code, ordinary prose and astral text.
+edges, lists, quotes, theorem containers, code, ordinary prose and astral text, and
+labels that differ only in their white space or hold nothing else
+([references](LIVING-DOCUMENTS.md#parsing)).
 This is a bounded regression corpus, not an exhaustive proof of parser equivalence.
+The [texts at the limits](../web/workspace/src/lib/limits.fixtures.json) are cases of
+their own, which say what each side reads.
 
 The tests cover saved-history reads, ordinary edits and exact revert under both
 profiles; immutable snapshots are never migrated.
@@ -67,7 +83,7 @@ Run the focused checks from the repository root:
 
 ```sh
 uv run pytest packages/orchestrator/tests/test_document_parser.py packages/orchestrator/tests/test_table_profiles.py packages/orchestrator/tests/test_document_identity.py
-npm --prefix web/workspace test -- src/lib/blockmap.test.ts server/table-parity.test.mjs
+npm --prefix web/workspace test -- src/lib/blockmap.test.ts src/lib/limits.test.ts server/table-parity.test.mjs
 ```
 
 The browser differential test invokes the bounded local

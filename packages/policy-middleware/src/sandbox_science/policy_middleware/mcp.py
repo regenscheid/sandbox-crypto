@@ -8,6 +8,11 @@ admits there, the middleware reads the JSON-RPC message as the MCP proxy reads o
 (``sandbox_science.policy.mcp_wire``), and the evaluator decides it with the library's tool
 rules and records it.
 
+The message is read as UTF-8, so a request that says its body is in another charset is
+refused rather than decoded (``_readable_body``): the server decodes the bytes itself, in
+the charset the request names, and a body that is an innocent message in UTF-8 and a denied
+``tools/call`` in UTF-7 must not be admitted as the first and run as the second.
+
 The answers to its ``tools/list`` requests are read whole before the sandbox gets them
 (``ListingCheck``): the tools the policy denies are dropped and the rest marked with their
 class and whether they escalate, as the MCP proxy does (``sandbox_science.policy.
@@ -72,6 +77,13 @@ RUN_HEADER: Final = "sandbox-science-run"
 ATTRIBUTION_MISSING: Final = "attribution_missing"
 """An MCP call that does not name its session, or names it or its run malformed."""
 _LABEL_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+TYPE_HEADER: Final = "content-type"
+ENCODING_HEADER: Final = "content-encoding"
+JSON_MEDIA_TYPE: Final = "application/json"
+"""The media type MCP's Streamable HTTP transport gives a POST that carries a message."""
+UTF8_CHARSETS: Final = frozenset({"utf-8", "utf8"})
+"""The charset names a request may give. Both name UTF-8 to every decoder a server reads
+its body with, so the middleware judges the same characters the server runs."""
 _REQUEST_KEYS: Final = frozenset({"jsonrpc", "id", "method", "params"})
 _INITIALIZE_KEYS: Final = frozenset({"protocolVersion", "capabilities", "clientInfo"})
 MAX_RECORDED_TEXT: Final = 256
@@ -173,6 +185,7 @@ def read_call(
         raise McpRequestError(
             REQUEST_UNCLASSIFIABLE, "MCP requests are POSTs to the endpoint, without a query"
         )
+    _readable_body(headers)
     session, run = _attribution(headers)
     try:
         value = mcp_wire.loads(body)
@@ -196,14 +209,14 @@ def read_call(
         raise McpRequestError(REQUEST_UNCLASSIFIABLE, "one JSON-RPC request or notification")
     params = cast("dict[str, object] | None", raw)
     try:
-        if name == "initialize":
+        if "id" not in message:
+            # A notification, whatever method it names: only those a client sends pass.
+            forwarded = mcp_wire.notification_params(name, params)
+        elif name == "initialize":
             forwarded = _initialize_params(params)
-            encoded = mcp_wire.dumps(forwarded)
-        elif "id" in message:
-            forwarded = mcp_wire.forwarded_params(name, params)
-            encoded = mcp_wire.dumps(forwarded) if forwarded is not None else b""
         else:
-            encoded = mcp_wire.dumps(params) if params is not None else b""
+            forwarded = mcp_wire.forwarded_params(name, params)
+        encoded = mcp_wire.dumps(forwarded) if forwarded is not None else b""
     except McpWireError as exc:
         raise McpRequestError(REQUEST_UNCLASSIFIABLE, str(exc)) from exc
     if len(encoded) > max_argument_bytes:
@@ -231,6 +244,63 @@ def read_call(
     )
 
 
+def _readable_body(headers: Sequence[tuple[str, str]]) -> None:
+    """Refuse a POST whose body the middleware cannot read the way the server will.
+
+    The body is judged as UTF-8, so a request that names another charset is refused rather
+    than decoded. A body that is an innocent message in UTF-8 and a denied ``tools/call``
+    in UTF-7 would otherwise be admitted and recorded as the first and run as the second:
+    servers built on Express, or on the TypeScript MCP SDK up to 1.24.0, decode the body in
+    the charset the request names. Deciding every charset for them would mean judging one
+    body several times over, with no way to know which reading the server takes; one media
+    type and one charset is what MCP's transport sends and all the middleware can answer
+    for.
+
+    A coding is refused for the same reason: OpenShell passes the body de-chunked but not
+    decompressed, so a coded body would be judged in its coded form and run as what it
+    decodes to.
+    """
+    types = _header_values(headers, TYPE_HEADER)
+    if len(types) != 1 or not _utf8_json(types[0]):
+        # The values are the sandbox's own text: bounded, as everything recorded of it is.
+        shown = _bounded(", ".join(types)) or "no Content-Type"
+        raise McpRequestError(
+            REQUEST_UNCLASSIFIABLE,
+            f"an MCP request carries one {JSON_MEDIA_TYPE} body in UTF-8, not {shown}",
+        )
+    codings = _header_values(headers, ENCODING_HEADER)
+    if any(coding.strip().lower() != "identity" for coding in codings):
+        raise McpRequestError(
+            REQUEST_UNCLASSIFIABLE,
+            f"an MCP request's body is not coded, but says {_bounded(', '.join(codings))}",
+        )
+
+
+def _utf8_json(value: str) -> bool:
+    """Whether a Content-Type names ``application/json`` with at most ``charset=utf-8``.
+
+    Written the way a lenient HTTP parser reads one, so that nothing passes here which a
+    server would read as another type or charset: the case is ignored, whitespace around
+    the type, the parameter and its ``=`` is allowed, and the value may be quoted.
+    Anything further, a second parameter or a second media type included, is not what MCP
+    sends and is refused rather than interpreted.
+    """
+    kind, semicolon, parameter = value.partition(";")
+    if kind.strip().lower() != JSON_MEDIA_TYPE:
+        return False
+    if not semicolon:
+        return True
+    name, _, charset = parameter.partition("=")
+    if name.strip().lower() != "charset":
+        return False
+    # A parameter with no value at all leaves an empty charset, which the set below refuses,
+    # so nothing further is needed to tell `charset` from `charset=utf-8`.
+    text = charset.strip()
+    if len(text) > 1 and text.startswith('"') and text.endswith('"'):
+        text = text[1:-1]
+    return text.lower() in UTF8_CHARSETS
+
+
 def _initialize_params(params: Mapping[str, object] | None) -> dict[str, object]:
     """``initialize``'s parameters: the agent's client declares no capabilities, so the
     server has no grounds for sampling, elicitation or roots requests, as with the proxy."""
@@ -241,9 +311,15 @@ def _initialize_params(params: Mapping[str, object] | None) -> dict[str, object]
     return fields
 
 
+def _header_values(headers: Sequence[tuple[str, str]], name: str) -> list[str]:
+    """Every value of header ``name``, which OpenShell lowercases and trims, in wire order:
+    a header the sandbox repeated arrives as one entry each."""
+    return [value for header, value in headers if header == name]
+
+
 def _attribution(headers: Sequence[tuple[str, str]]) -> tuple[str, str | None]:
-    sessions = [value for name, value in headers if name == SESSION_HEADER]
-    runs = [value for name, value in headers if name == RUN_HEADER]
+    sessions = _header_values(headers, SESSION_HEADER)
+    runs = _header_values(headers, RUN_HEADER)
     if len(sessions) != 1 or not _LABEL_RE.fullmatch(sessions[0]):
         raise McpRequestError(ATTRIBUTION_MISSING, "an MCP call names its session, once")
     if len(runs) > 1 or (runs and not _LABEL_RE.fullmatch(runs[0])):

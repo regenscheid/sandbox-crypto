@@ -93,37 +93,42 @@
     }}
   />
   {#if actions}<div class="attachment-actions">
-      <button type="button" disabled={disabled || busy} onclick={() => input.click()}
-        >＋ Attach files</button
-      ><button
+      <button type="button" disabled={disabled || busy} onclick={() => input.click()}>
+        ＋ Attach files
+      </button><button
         type="button"
         disabled={disabled || loading}
         onclick={() => (showPrevious ? (showPrevious = false) : void readPrevious())}
-        >Stored files</button
-      ><span class="muted">or drop here · up to 100 MiB each</span>
+      >
+        Stored files
+      </button><span class="muted">or drop here · up to 100 MiB each</span>
     </div>{/if}
   {#if files.length || pending.length}<ul class="attachment-cards" aria-label="Message attachments">
       {#each files as file (file.upload_id)}<li>
-          <span
-            ><strong>{file.filename}</strong><small>Stored · {formatFileSize(file.size)}</small
-            ></span
-          ><button
+          <span>
+            <strong>{file.filename}</strong><small>Stored · {formatFileSize(file.size)}</small>
+          </span><button
             type="button"
             disabled={disabled || busy}
             aria-label={`Remove ${file.filename} from message`}
             onclick={() => {
               draft.files = files.filter((f) => f.upload_id !== file.upload_id);
-            }}>×</button
+            }}
           >
+            ×
+          </button>
         </li>{/each}
       {#each pending as item (item.id)}<li>
-          <span>{item.file.name}<small>{busy ? 'Uploading…' : 'Not uploaded'}</small></span
-          >{#if !busy}<button
+          <span>
+            {item.file.name}<small>{busy ? 'Uploading…' : 'Not uploaded'}</small>
+          </span>{#if !busy}<button
               aria-label={`Remove ${item.file.name}`}
               onclick={() => {
                 draft.pending = pending.filter((p) => p.id !== item.id);
-              }}>×</button
-            >{/if}
+              }}
+            >
+              ×
+            </button>{/if}
         </li>{/each}
     </ul>{/if}
   {#if pending.length && !busy}<button {disabled} onclick={retry}>Retry upload</button>{/if}
@@ -132,8 +137,10 @@
         class="quiet-button"
         onclick={() => {
           showPrevious = false;
-        }}>Close stored files</button
+        }}
       >
+        Close stored files
+      </button>
       {#each previous as file (file.upload_id)}<button
           disabled={disabled ||
             busy ||
@@ -141,11 +148,13 @@
             files.some((f) => f.upload_id === file.upload_id)}
           onclick={() => {
             draft.files = [...files, file];
-          }}>{file.filename}</button
-        >{:else}<p class="muted">No stored files yet.</p>{/each}
-      {#if cursor !== null}<button disabled={loading} onclick={() => readPrevious(true)}
-          >More files</button
-        >{/if}
+          }}
+        >
+          {file.filename}
+        </button>{:else}<p class="muted">No stored files yet.</p>{/each}
+      {#if cursor !== null}<button disabled={loading} onclick={() => readPrevious(true)}>
+          More files
+        </button>{/if}
     </div>{/if}
   {#if error}<ErrorMessage {error} />{/if}
 </div>

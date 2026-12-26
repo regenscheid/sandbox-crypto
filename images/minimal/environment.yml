@@ -13,4 +13,7 @@ dependencies:
   - python 3.14.*
   - ipykernel >=6.29
   - jupyter_client >=8.6
+  # Only ipykernel and jupyter_client need tornado. It is named for its security fixes:
+  # 6.6.1 has CVE-2026-126347's, 6.6.2 three more advisories'. A solve cannot go below them.
+  - tornado >=6.6.2
   - pip

@@ -118,21 +118,22 @@
   Inspect the actual visible request captured before a model dispatch, including live and
   interrupted attempts.
 </p>
-<label
-  >Capture scope <select
+<label>
+  Capture scope <select
     value={scope}
     onchange={(event) => {
       scope = event.currentTarget.value as typeof scope;
       void refresh();
     }}
   >
-    <option value="attempt">Selected attempt</option><option value="agent"
-      >This agent across continuations</option
-    >
-  </select></label
->
-<button type="button" onclick={() => void refresh()} disabled={busy}>Refresh latest captures</button
->
+    <option value="attempt">Selected attempt</option><option value="agent">
+      This agent across continuations
+    </option>
+  </select>
+</label>
+<button type="button" onclick={() => void refresh()} disabled={busy}>
+  Refresh latest captures
+</button>
 {#if error}<ErrorMessage {error} />{/if}
 {#if busy}<p role="status">Loading captured context…</p>{/if}
 {#if loaded && !calls.length}<p>
@@ -149,15 +150,15 @@
       >
         {formatTime(call.at)} · {call.kind} · {call.alias}
       </button>
-      <small
-        >{call.run} · {call.identity}{#if !call.captured}
-          · {call.omitted ?? 'Capture unavailable'}{/if}</small
-      >
+      <small>
+        {call.run} · {call.identity}{#if !call.captured}
+          · {call.omitted ?? 'Capture unavailable'}{/if}
+      </small>
     </li>{/each}
 </ol>
-{#if before !== null}<button type="button" disabled={busy} onclick={() => void refresh(true)}
-    >Older dispatches</button
-  >{/if}
+{#if before !== null}<button type="button" disabled={busy} onclick={() => void refresh(true)}>
+    Older dispatches
+  </button>{/if}
 {#if selected}
   <p>{coverage}</p>
   <ol class="parts" start={(parts[0]?.ordinal ?? 0) + 1}>
@@ -170,9 +171,9 @@
         >
           {part.section ?? part.kind} · {part.role} · {part.bytes.toLocaleString()} bytes
         </button>
-        {#if part.origin?.message}<small
-            >Archive {part.origin.message} · position {part.origin.position}</small
-          >{/if}
+        {#if part.origin?.message}<small>
+            Archive {part.origin.message} · position {part.origin.position}
+          </small>{/if}
         {#if part.version}<small>Prompt version {part.version}</small>{/if}
         {#if part.native_omitted}<small>Provider-native replay omitted</small>{/if}
       </li>{/each}
@@ -180,13 +181,17 @@
   {#if parts[0]?.ordinal}<button
       type="button"
       disabled={busy}
-      onclick={() => selected && void open(selected)}>First parts</button
-    >{/if}
+      onclick={() => selected && void open(selected)}
+    >
+      First parts
+    </button>{/if}
   {#if after !== null}<button
       type="button"
       disabled={busy}
-      onclick={() => selected && void open(selected, after ?? 0)}>Next parts</button
-    >{/if}
+      onclick={() => selected && void open(selected, after ?? 0)}
+    >
+      Next parts
+    </button>{/if}
 {/if}
 {#if current && text}
   <h4>Part {current.ordinal + 1}: {current.section ?? current.kind}</h4>
@@ -198,13 +203,17 @@
   {#if text.offset}<button
       type="button"
       disabled={busy}
-      onclick={() => current && void read(current)}>Start of part</button
-    >{/if}
+      onclick={() => current && void read(current)}
+    >
+      Start of part
+    </button>{/if}
   {#if text.next_offset !== null}<button
       type="button"
       disabled={busy}
-      onclick={() => current && void read(current, text?.next_offset ?? 0)}>Next text chunk</button
-    >{/if}
+      onclick={() => current && void read(current, text?.next_offset ?? 0)}
+    >
+      Next text chunk
+    </button>{/if}
 {/if}
 
 <style>

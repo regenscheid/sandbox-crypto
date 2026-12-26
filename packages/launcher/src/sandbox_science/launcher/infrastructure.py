@@ -126,9 +126,10 @@ class InfrastructureRecovery:
                         and self.clock.monotonic() - healthy_since >= self.steady
                     ):
                         self.save(RecoveryState())
-                elif alive is not None or self.state.attempts:
-                    if self.clock.now().timestamp() >= self.state.retry_after:
-                        return
+                elif (
+                    alive is not None or self.state.attempts
+                ) and self.clock.now().timestamp() >= self.state.retry_after:
+                    return
             was_alive = alive is True
             if await wait_or_sleep(self.clock, self.stopping, self.poll):
                 return

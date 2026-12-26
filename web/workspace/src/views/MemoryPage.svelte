@@ -124,14 +124,17 @@
         type="button"
         role="tab"
         aria-selected={section === 'accepted'}
-        onclick={() => (section = 'accepted')}>Entries {shown.memory.entries.length}</button
-      ><button
+        onclick={() => (section = 'accepted')}
+      >
+        Entries {shown.memory.entries.length}
+      </button><button
         type="button"
         role="tab"
         aria-selected={section === 'proposals'}
         onclick={() => (section = 'proposals')}
-        >Proposals <span class:waiting={proposals.length > 0}>{proposals.length}</span></button
       >
+        Proposals <span class:waiting={proposals.length > 0}>{proposals.length}</span>
+      </button>
     </div>
     <button type="button" class="link-button" onclick={() => void load()}>Refresh</button>
   </div>
@@ -202,8 +205,10 @@
       type="button"
       class="primary-button"
       disabled={saving.busy || adding.trim() === '' || problem !== null}
-      onclick={add}>Add</button
+      onclick={add}
     >
+      Add
+    </button>
   </section>
 {/if}
 

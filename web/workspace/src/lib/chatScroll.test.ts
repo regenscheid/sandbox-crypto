@@ -33,6 +33,14 @@ describe('following the newest output', () => {
     expect(scroll.resized(box(1100, 1400, 300))).toBeNull();
   });
 
+  it('does not start for a reader who comes back to a place further up', () => {
+    const scroll = new ChatScroll(false);
+    expect(scroll.resized(box(0))).toBeNull();
+    expect(scroll.following).toBe(false);
+    scroll.scrolled(box(600));
+    expect(scroll.following).toBe(true);
+  });
+
   it('counts a few lines above the end as being there, and no more', () => {
     const scroll = shown();
     scroll.scrolled(box(600 - FOLLOW_SLACK));

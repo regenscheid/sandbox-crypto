@@ -2,12 +2,14 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, expect, it, vi } from 'vitest';
 import ReviewsPanel from '../views/ReviewsPanel.svelte';
+import { places } from './places';
 
 const mounted: ReturnType<typeof mount>[] = [];
 afterEach(async () => {
   for (const component of mounted.splice(0)) await unmount(component);
   document.body.innerHTML = '';
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 async function settle() {
   for (let i = 0; i < 8; i++) {
@@ -100,4 +102,31 @@ it('opens a review under its entry, links its work in the conversation, and sums
   place(entries[0]!).dispatchEvent(other);
   expect(other.defaultPrevented).toBe(false);
   expect(place(entries[0]!).getAttribute('href')).toBe('#/projects/p1/sessions/s1/runs/name-b');
+});
+
+it.each([
+  ['into view that a link names', false],
+  ['not into view when the user comes back to where they left it', true],
+])('brings the review %s', async (_, back) => {
+  const scrolled = vi.spyOn(Element.prototype, 'scrollIntoView').mockImplementation(() => {});
+  vi.spyOn(places, 'holds').mockReturnValue(back);
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string) => {
+      const listed = { reviews: [review('review-1', 'run-a')], unreviewed: [] };
+      const lists = { ...listed, checks: [], queue: [], findings: [], next_after: null };
+      return Response.json(
+        url.includes('/reviews/review-1')
+          ? { review: review('review-1', 'run-a'), evidence: [], next_after: null }
+          : lists,
+      );
+    }),
+  );
+  const target = document.createElement('div');
+  document.body.append(target);
+  const props = { projectId: 'p1', sessionId: 's1', reviewId: 'review-1' };
+  mounted.push(mount(ReviewsPanel, { target, props }));
+  await settle();
+  expect(target.querySelector('[aria-label="Review detail"]')).not.toBeNull();
+  expect(scrolled).toHaveBeenCalledTimes(back ? 0 : 1);
 });

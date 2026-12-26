@@ -6,6 +6,7 @@
 -->
 <script lang="ts">
   import { untrack } from 'svelte';
+  import { places } from '../lib/places';
   import { emptyReviewPanel, panelBusy, ReviewBrowser } from '../lib/reviewBrowser';
   import ErrorMessage from './ErrorMessage.svelte';
   import FindingList from './FindingList.svelte';
@@ -35,11 +36,14 @@
     void browser.refresh();
   });
   let section = $state<HTMLElement | null>(null);
-  // A link names one review: choose it once, and bring the panel into view. The session
-  // view is keyed by the review the link names, so it never changes here.
+  // A link names one review: choose it once, and bring the panel into view, unless the user
+  // comes back to where they left it. The session view is keyed by the review the link names,
+  // so it never changes here.
   const linked = untrack(() => reviewId);
   if (linked !== null) {
-    void browser.open(linked).then(() => section?.scrollIntoView?.());
+    void browser.open(linked).then(() => {
+      if (section && !places.holds(section)) section.scrollIntoView?.();
+    });
   }
 </script>
 
@@ -51,8 +55,10 @@
   </p>
   <button disabled={busy} onclick={refreshAll}>Refresh reviews</button><button
     disabled={busy}
-    onclick={() => browser.request()}>Request review at next live safe point</button
+    onclick={() => browser.request()}
   >
+    Request review at next live safe point
+  </button>
   {#if panel.notice}<p role="status">{panel.notice}</p>{/if}
   {#if panel.requestError}<ErrorMessage error={panel.requestError} />{/if}
   <ReviewList {panel} {browser} {busy} {projectId} {sessionId} {runName} />

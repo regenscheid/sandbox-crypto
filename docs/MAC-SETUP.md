@@ -9,7 +9,9 @@ UI. Mac launch, restart and Resume have not yet passed native acceptance; see
 
 ## What you need before starting
 
-- An Apple Silicon Mac and a native ARM64 terminal. OpenShell v0.1.12's MicroVM
+- An Apple Silicon Mac with macOS 15 or later, and a native ARM64 terminal.
+  `google-re2`, which the launcher needs, has no wheel for older releases since
+  1.1.20261208, and building it needs Bazel. OpenShell v0.1.12's MicroVM
   runtime uses macOS Hypervisor.framework; this path does not use Docker Desktop
   for research sandboxes. `uname -m` must print `arm64`, not `x86_64` under Rosetta.
 - Homebrew, Git and internet access to GitHub Releases and GHCR. OpenShell's
@@ -261,7 +263,7 @@ The rest of the application config also needs these Mac-specific corrections:
    (`ghcr.io/regenscheid/sandbox-crypto/orchestrator:6bb73871` and
    `6bb738718cdde53199aacfd580eae005e983e3f9`); the launcher rejects a mismatch.
 5. Build the web application and math checker in this checkout. They need
-   Node.js 22.12 or newer; use 22.13 or newer for figure checks:
+   Node.js 22.13 or newer:
 
    ```sh
    cd web/workspace
@@ -326,7 +328,7 @@ testing restart and Resume.
 | VM socket path is too long | Shorten `directory` or use a shorter volume name before `install`. |
 | `Operation not supported (os error 45)` as the VM driver starts | The chosen volume may not support Unix sockets. Run `diskutil info /Volumes/ExternalSSD` (substitute your mount point) to inspect its filesystem, then run the updated helper's `install` to probe socket support. For ExFAT, use the APFS sparse bundle above or another APFS volume. Leave the existing `SandboxScience` directory in place; do not erase it. |
 | Port 18081 is already in use | Choose a free `gateway_port` before `install`; do not overwrite a live gateway config or attach to another gateway. |
-| Installed OpenShell version differs | The helper requires v0.1.12 and will not replace another version itself. Its error prints the upgrade command, `curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/v0.1.12/install.sh \| OPENSHELL_VERSION=v0.1.12 sh`, which reinstalls the Homebrew formula and restarts its gateway service; the VM state on the volume is kept. The next `install` or `smoke` then rewrites the helper's own gateway config, which named the VM driver's directory in the driver's table, where v0.1.11 deprecates it, with the directory in the gateway's table; a config that is not exactly the helper's is left alone and reported. The first `smoke` after an upgrade prepares the VM images again once, since the driver names its prepared images after the release; an earlier release's stay on the volume unused and can be removed by hand. |
+| Installed OpenShell version differs | The helper requires v0.1.12, the last release with the VM driver ([why](OPENSHELL-EVALUATION.md#v0114-2026-12-25)), and will not replace another version itself. Its error prints the upgrade command, `curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/v0.1.12/install.sh \| OPENSHELL_VERSION=v0.1.12 sh`, which reinstalls the Homebrew formula and restarts its gateway service; the VM state on the volume is kept. The next `install` or `smoke` then rewrites the helper's own gateway config, which named the VM driver's directory in the driver's table, where v0.1.11 deprecates it, with the directory in the gateway's table; a config that is not exactly the helper's is left alone and reported. The first `smoke` after an upgrade prepares the VM images again once, since the driver names its prepared images after the release; an earlier release's stay on the volume unused and can be removed by hand. |
 | `vm compute driver binary not found` | Update the checkout with `git pull --ff-only`, then run `./scripts/mac-local install` and `./scripts/mac-local smoke` again. The helper now locates the driver in the gateway's Homebrew installation and pins its directory. If `install` says the executable is missing, inspect `brew list nvidia/openshell/openshell`; the pinned installation is incomplete and needs repair before a smoke retry. Preserve the selected-volume state. |
 | `name exceeds maximum length (22 > 19)` during `smoke` | Update `dev` with `git pull --ff-only` and rerun `./scripts/mac-local smoke`. Older helper versions generated a test sandbox name longer than OpenShell v0.1.3 to v0.1.12 accept. The corrected name stays below 19 characters. |
 | Sage exits with status 126 or `Permission denied` for `/opt/sandbox-science/bin/sage` | The helper predates its smoke sandbox policy; OpenShell's default policy does not include the image's Conda prefix. Update with `git pull --ff-only` and rerun `smoke`. |

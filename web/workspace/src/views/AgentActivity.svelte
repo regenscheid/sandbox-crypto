@@ -58,18 +58,21 @@
   <h3>Activity</h3>
   <PollStatus phase={view.phase} hasData={view.data !== null} what="Agent events" />
   {#if trimmed}<p class="muted">
-      Showing the latest 400 loaded events. <a href={runHref(projectId, sessionId, run)}
-        >Full history</a
-      >
+      Showing the latest 400 loaded events. <a href={runHref(projectId, sessionId, run)}>
+        Full history
+      </a>
     </p>{/if}
-  <label
-    >Event category <select bind:value={category}
-      ><option value="all">All</option
-      >{#each ['started', 'user', 'model', 'assistant', 'tool', 'notice', 'waiting', 'fold', 'model_profile', 'stopped'] as kind}<option
-          value={kind}>{kind}</option
-        >{/each}</select
-    ></label
-  >
+  <label>
+    Event category <select bind:value={category}>
+      <option value="all">
+        All
+      </option>{#each ['started', 'user', 'model', 'assistant', 'tool', 'notice', 'waiting', 'fold', 'model_profile', 'stopped'] as kind}<option
+          value={kind}
+        >
+          {kind}
+        </option>{/each}
+    </select>
+  </label>
   <label>Search loaded events <input type="search" bind:value={search} /></label>
   {#if view.data}
     <ol>
@@ -77,8 +80,9 @@
           <button
             aria-expanded={selected === String(event.seq)}
             onclick={() => (selected = selected === String(event.seq) ? '' : String(event.seq))}
-            >{event.seq} · {event.kind} · {formatTime(event.at)}</button
-          >{#if selected === String(event.seq)}<pre>{visible(
+          >
+            {event.seq} · {event.kind} · {formatTime(event.at)}
+          </button>{#if selected === String(event.seq)}<pre>{visible(
                 JSON.stringify(event.data, null, 2),
               )}</pre>{/if}
         </li>{:else}<li>No loaded events match.</li>{/each}

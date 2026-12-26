@@ -151,8 +151,10 @@
                 {#if words.key === 'awaiting_classification'}<button
                     type="button"
                     class="link-button"
-                    onclick={() => onclassify(server.name)}>Classify</button
-                  >{/if}
+                    onclick={() => onclassify(server.name)}
+                  >
+                    Classify
+                  </button>{/if}
                 <ConfirmAction
                   label="Unassign"
                   confirm="Unassign it"
@@ -183,9 +185,9 @@
                     failure={connectionsFailure}
                   />
                 </dl>
-                <a href={managedHref(server.name)}
-                  >Its connection in Settings → Connectors &amp; skills</a
-                >
+                <a href={managedHref(server.name)}>
+                  Its connection in Settings → Connectors &amp; skills
+                </a>
               {/if}
               {#if found.control?.approval}<ApprovalEntry
                   entry={found.control.approval.entry}
@@ -213,8 +215,9 @@
                 type="button"
                 disabled={assigning !== null}
                 onclick={() => void assign(server.name)}
-                >{assigning === server.name ? 'Assigning…' : 'Assign'}</button
               >
+                {assigning === server.name ? 'Assigning…' : 'Assign'}
+              </button>
             </li>
           {/each}
         </ul>

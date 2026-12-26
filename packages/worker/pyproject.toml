@@ -9,7 +9,7 @@ dependencies = [
     "sandbox-science-contracts",
     "sandbox-science-event-store",
     "sandbox-science-policy",
-    "aiohttp>=3.10",
+    "aiohttp>=3.14",
 ]
 
 [project.optional-dependencies]

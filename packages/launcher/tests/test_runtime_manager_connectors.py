@@ -621,8 +621,8 @@ async def test_a_replacement_waits_while_both_anchor_claims_are_mounted(
         def end(name: str) -> None:
             """The connector's process ends, as one does once control closes its drained
             connection (CS-30)."""
-            for pid, running in live_connectors(site.tmp_path).items():
-                if running == name:
+            for pid, sandbox in live_connectors(site.tmp_path).items():
+                if sandbox == name:
                     os.kill(pid, signal.SIGTERM)
 
         found.policies["crypto"] += b"# a second revision\n"

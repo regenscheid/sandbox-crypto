@@ -10,7 +10,7 @@ unknown origins/assets and missing or changed inputs. There is no build-time
 network fetch. Vite's complete upstream license file includes notices for its
 own build dependencies; copying it intentionally includes those extra notices.
 
-KaTeX 0.18.9's package root is MIT, but its distributed fonts' TTF name records
+KaTeX 0.19.1's package root is MIT, but its distributed fonts' TTF name records
 explicitly name SIL OFL 1.1, the copyright holders and reserved font names. The
 build extracts those exact statements from the hash-checked TTF counterparts of
 the emitted fonts, and appends the complete OFL license body. It does not modify
@@ -66,7 +66,7 @@ import of the scripting sandbox, the viewer components or the legacy build fails
 the build. The GUI's own build refuses PDF.js entirely.
 
 The document editor's Rich view is a part of the GUI's build loaded when the view
-is first shown. Its 83 packages (Milkdown, ProseMirror, the unified Markdown parser
+is first shown. Its 71 packages (Milkdown, ProseMirror, the unified Markdown parser
 and `diff`) are pinned in `packages` like the others, each by its version, declared
 license and the SHA-256 of the license file in its package root; all are MIT but
 `diff`, which is BSD-3-Clause. None ships a stylesheet, a font or another asset:

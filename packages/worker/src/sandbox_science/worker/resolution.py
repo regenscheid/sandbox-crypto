@@ -54,7 +54,7 @@ CONDA_INSTALL: Final = (
 """micromamba installs the request's specs, pinned to exactly the decided files: each by
 channel, subdir, name, version and build, in ``pinned_packages`` (its first argument),
 so the solve links those builds and nothing else they need, and the environment's history
-records the request, not the pins. micromamba 2.9, the images' (MICROMAMBA_VERSION in
+records the request, not the pins. micromamba 2.10, the images' (MICROMAMBA_VERSION in
 images/Containerfile), reads the pins from MAMBA_PINNED_PACKAGES, separated by commas."""
 CONDA_UPGRADE_DRY_RUN: Final = (
     'exec micromamba update --dry-run --json -y -p "${CONDA_PREFIX:?is not set}" "$@"'
@@ -663,7 +663,7 @@ def unplanned(
 ) -> list[str]:
     """Packages an install added or changed that the decided set does not hold: by name and
     version, and for Conda by build and, from ``lockfile``, channel too, since micromamba
-    2.9 keeps a pin to its name, version and build but not to its channel."""
+    2.10 keeps a pin to its name, version and build but not to its channel."""
     decided = list(files)
     conda = {f.name: f for f in decided if f.ecosystem == "conda"}
     pip = {(pep503(f.name), f.version) for f in decided if f.ecosystem == "pypi"}

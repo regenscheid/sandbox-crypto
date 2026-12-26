@@ -44,10 +44,10 @@ package = false
 # sync` build the members with exactly these, not the newest `hatchling>=1.25` allows.
 build-constraint-dependencies = [
     "hatchling==1.33.0",
-    "packaging==26.3",
+    "packaging==26.4",
     "pathspec==1.1.1",
     "pluggy==1.7.0",
-    "tomlkit==0.15.2",
+    "tomlkit==0.15.3",
     "trove-classifiers==2026.9.21.13",
 ]
 
@@ -102,6 +102,9 @@ testpaths = ["packages", "images"]
 addopts = "--import-mode=importlib -ra --strict-markers"
 # pytest-asyncio runs every async test and fixture; pytest-aiohttp recommends this mode.
 asyncio_mode = "auto"
+# Every async fixture here has function scope, which pytest-asyncio's next major version
+# makes the default; unset, it warns at the start of each run.
+asyncio_default_fixture_loop_scope = "function"
 # A hung test fails after five minutes instead of stalling the run (--timeout=0 turns this off).
 timeout = 300
 markers = [
