@@ -59,6 +59,10 @@ SLIM = ("files", "paths_data")
 """What a base package's record in the layer replaces: its file list becomes the layer's own
 entries for the package (its programs and shared libraries), which micromamba removes before
 it links a replacement, and the rest is what it solves with."""
+COPY_TIME = 978_307_200 * 10**9
+"""The time the worker gives a copy it writes itself, in place of the base record's, so that
+the package fingerprint knows it over any base (provisioning.COPY_TIME). The build writes the
+base's own time; the check takes either."""
 
 DOCUMENTATION = ("share/doc", "share/man", "share/gtk-doc", "etc/conda/test-files")
 """Read by people, never by a program in the sandbox. conda's test files are its packages'
@@ -535,9 +539,8 @@ def check_layer(base: Path, layer: Path, alias: Path = ALIAS) -> list[str]:
     for name in sorted(records & slims):
         expected = slim(base, json.loads((base / "conda-meta" / name).read_text()))
         found = layer / "conda-meta" / name
-        if json.loads(found.read_text()) != expected or (
-            found.stat().st_mtime_ns != (base / "conda-meta" / name).stat().st_mtime_ns
-        ):
+        times = ((base / "conda-meta" / name).stat().st_mtime_ns, COPY_TIME)
+        if json.loads(found.read_text()) != expected or found.stat().st_mtime_ns not in times:
             problems.append(f"{found} is not the base's record")
     pinned = base / "conda-meta" / "pinned"
     expected_pins = [*(pinned.read_text().splitlines() if pinned.exists() else [])]

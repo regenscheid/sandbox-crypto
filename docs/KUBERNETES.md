@@ -230,7 +230,8 @@ rewrite the workspace, and a layer or link pointing anywhere else fails the layo
 like a missing prefix. Checkpoints keep links as links.
 
 Restoring the original prefix and known package fingerprint can release that
-specific hold. A durable pending acknowledgement survives a worker restart; the
+specific hold, and so does a rebuilt image under the held workspace, against the
+revision its new base makes ([worker](WORKER.md#persistent-research-prefix-continuity)). A durable pending acknowledgement survives a worker restart; the
 executor revalidates the restored state before aligning its cached baseline, and
 the worker records the acknowledged package epoch before admitting execution or
 new package changes. Unfinished package journals and unrelated recovery holds
@@ -301,13 +302,18 @@ scratch and configuration).
 The seed init container mounts the claim at `/mnt/openshell-workspace`, leaving
 image `/sandbox` visible as the source. The [seed algorithm (v0.1.14 source)](https://github.com/ai-openshell/openshell/blob/v0.1.14/crates/openshell-sandbox/src/main.rs#L1877)
 copies file bytes, preserves symlinks without following them, normalizes ownership
-permissions and fsyncs. Since v0.1.13 it copies into `.sandbox.seeding` on the claim and
-renames that to `sandbox`, mode 0700, once the copy is whole; an interrupted copy starts over
-at the next start. The agent mounts that directory over `/sandbox`. A sandbox made by v0.1.12
-or earlier keeps its stored Pod template and with it the older way: its files are at the
-claim's root, with an `.openshell-initialized` file written last, and a partial copy is not
-resumed ([where checkpoints find them](KUBERNETES-BUNDLE.md#workspace-checkpoints)). Either
-way the real prefix survives pod replacement, while the image's `/opt` compatibility symlink
+permissions and fsyncs, and keeps no file times, so the layer's copies of the base's package
+records count as the layer's own packages in the package fingerprint until the layer first
+moves onto a new image's base, which settles them and reports the base it moved onto and the
+halves it found; the worker accounts for the layer by that report, since no start can compute
+the half it recorded here again ([images](IMAGES.md#the-environment-outside-the-workspace-b11)).
+Since v0.1.13 it copies into `.sandbox.seeding` on the claim and renames that to `sandbox`,
+mode 0700, once the copy is whole; an interrupted copy starts over at the next start. The
+agent mounts that directory over `/sandbox`. A sandbox made by v0.1.12 or earlier keeps its
+stored Pod template and with it the older way: its files are at the claim's root, with an
+`.openshell-initialized` file written last, and a partial copy is not resumed
+([where checkpoints find them](KUBERNETES-BUNDLE.md#workspace-checkpoints)). Either way the
+real prefix survives pod replacement, while the image's `/opt` compatibility symlink
 still resolves into it.
 
 ## Storage lifecycle

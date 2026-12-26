@@ -16,12 +16,12 @@ import asyncio
 import logging
 import re
 from collections.abc import Callable
-from typing import Any, cast
+from functools import partial
+from typing import Any
 
 from pydantic import ValidationError
 
 from sandbox_science.contracts import Location
-from sandbox_science.contracts.revisions import MAX_REVISION_NOTE, MAX_REVISION_NOTES
 
 from . import prefix_continuity
 from .channel import ExecutorChannel, Message
@@ -42,20 +42,6 @@ MAX_EXECUTION_LOCKFILES = 4
 attempt whose package commands made a change. A revision left without one gets the
 current lockfile asked for instead, while it is current."""
 EXECUTION = re.compile(r"exe-[0-9a-f]{24}")
-
-
-def rebase_notes(raw: object) -> tuple[str, ...]:
-    """The notes an executor reports when it moved its workspace layer onto a new image's
-    base (provisioning.rebase_layer): bounded single lines, research code's text as data."""
-    fields = cast(dict[str, object], raw) if isinstance(raw, dict) else {}
-    notes = fields.get("notes")
-    found: list[str] = []
-    for note in cast(list[object], notes)[:MAX_REVISION_NOTES] if isinstance(notes, list) else []:
-        if isinstance(note, str):
-            text = re.sub(r"[\x00-\x1f\x7f]", "?", note)[:MAX_REVISION_NOTE]
-            if text:
-                found.append(text)
-    return tuple(found)
 
 
 class PackageChanges:
@@ -84,7 +70,38 @@ class PackageChanges:
         """Environments whose executor is asked for the current lockfile."""
 
     def hello(self, environment_id: str, channel: ExecutorChannel) -> None:
-        """Note the package state a new executor reports."""
+        """Note the package state a new executor reports.
+
+        Each start tells of the layer's last move onto a new image's base, since the worker
+        may not have heard the one that made it. Its notes belong to the revision that move
+        makes, and to no later one."""
+        move = prefix_continuity.LayerMove.read(channel.hello.get("layer_rebase"))
+        if move.error is not None:
+            # The move happens in the sandbox, where no operator looks, so this line is where
+            # the path in the way is named. It carries the remedy that works whether or not the
+            # move had begun -- clear what the reason names -- since nothing an operator can see
+            # says which it was: that is what the layer's marker records
+            # (provisioning.rebase_layer). Of the rollback it says only what holds for both: a
+            # move that had begun is made again under the old image and ends on the same path,
+            # so the hold may stay; one that failed before the marker was written leaves nothing
+            # due there and the hold ends at that start. Of the records it says only ``may``: a
+            # move that fails at its last step, writing the notes, has already written every
+            # record, entry and pin of this image's base, so the layer then holds this image's
+            # records and not an older image's. What is wrong in every case is that the move is
+            # unfinished -- the marker says a move began and no notes account for it -- which is
+            # what the hold is for. Where the workspace prefix is required, ``accept`` holds the
+            # environment for that rather than letting it report the layer as settled.
+            _log.warning(
+                "environment %s: its layer could not be moved onto the image's base, so the move"
+                " is unfinished and what the layer reports of its packages may be an older"
+                " image's: %s. Clear what that names in the workspace and the next start moves"
+                " the layer; putting the image its layer is on back may leave this in place,"
+                " since a move that had already begun is made again under that image and ends on"
+                " the same path. Where the workspace prefix is required the environment waits on"
+                " a workspace-prefix hold until a start moves the layer",
+                environment_id,
+                move.error,
+            )
         marked = self.store.package_status(environment_id)
         restoring = (
             marked is not None and marked[1] == "workspace-prefix"
@@ -100,6 +117,8 @@ class PackageChanges:
                 channel.incarnation,
                 channel.hello.get("workspace_prefix"),
                 channel.hello.get("environment"),
+                move,
+                partial(self._over_new_base, environment_id, move),
             )
         ):
             return
@@ -114,18 +133,30 @@ class PackageChanges:
                 "fingerprint": revision.fingerprint,
             }
             channel.hello["environment"] = revision.fingerprint
-        self.observe(
-            environment_id,
-            channel.hello.get("environment"),
-            "",
-            notes=rebase_notes(channel.hello.get("layer_rebase")),
-        )
+        known, now = self.store.revision(environment_id), channel.hello.get("environment")
+        base = prefix_continuity.reported_base(channel.hello.get("workspace_prefix"))
+        if (
+            known is not None
+            and isinstance(now, str)
+            and move.explains(known.fingerprint, now, base)
+        ):
+            self._over_new_base(environment_id, move, now)
+        else:
+            self.observe(environment_id, now, "")
         self.store.kernel_starts.epoch(
             environment_id,
             channel.incarnation,
             channel.hello.get("package_epoch"),
             channel.hello.get("environment"),
             remember=True,
+        )
+
+    def _over_new_base(
+        self, environment_id: str, move: prefix_continuity.LayerMove, fingerprint: str
+    ) -> int | None:
+        """The revision a new image's base under the environment's layer makes."""
+        return self.revisions.observe(
+            environment_id, fingerprint, notes=move.notes, over_new_base=True
         )
 
     def want_lockfile(self, environment_id: str) -> bool:
@@ -189,14 +220,7 @@ class PackageChanges:
         self.ask_lockfile(environment_id, live)
         return None if revision is None else str(revision)
 
-    def observe(
-        self,
-        environment_id: str,
-        fingerprint: object,
-        changed_by: str,
-        *,
-        notes: tuple[str, ...] = (),
-    ) -> int | None:
+    def observe(self, environment_id: str, fingerprint: object, changed_by: str) -> int | None:
         """The environment's revision after the executor reported ``fingerprint`` (W3).
 
         The first fingerprint is revision 0, and each different one counts one up,
@@ -205,7 +229,7 @@ class PackageChanges:
         here is one it could not account for. The executor is untrusted: research code
         can only make its own environment's revisions count up.
         """
-        return self.revisions.observe(environment_id, fingerprint, changed_by, notes=notes)
+        return self.revisions.observe(environment_id, fingerprint, changed_by)
 
     async def revised(self, environment_id: str, live: Live, message: Message) -> None:
         """A change to the environment's packages that the executor saw (CP-4, CP-16).

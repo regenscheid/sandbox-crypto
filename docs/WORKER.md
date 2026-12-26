@@ -794,6 +794,43 @@ sandbox: it is disposable, and its job fails and releases it
 a missing layout from an uncertain transport failure when the prefix Python cannot
 start. Metadata fingerprints detect continuity, not every installed byte's integrity.
 
+A rebuilt image under a retained workspace is a change of packages the worker
+accounts for, not drift: the base it reports matches the fingerprint's second half,
+and the layer's own half of the fingerprint is unchanged, or is one the executor's
+report of the layer's move names (`layer_rebase`, its `before`), or that report says
+the layer has moved onto the very base this start reports (its `base`)
+([images](IMAGES.md#the-environment-outside-the-workspace-b11)). The last is the only
+evidence a move can offer for a half the worker never recorded, which a seed that kept
+no file times leaves behind, and the executor reports a move only while the layer's
+own packages are as the move found them. Research code shares the sandbox and can
+write the marker: the claim buys it a revision over the new base in place of a hold
+for a change of its own packages, and no more — not the prefix identity, not a
+revision undone, not what the lockfile then lists, and no other hold. The alternative
+is a hold no rollback can clear. A report of a move onto another base than the start
+runs over is no evidence at all, wherever it is read: the gate that attaches the
+move's notes to the change takes the same base as the one that accounts for the
+fingerprint, so a stale or forged report buys nothing where the prefix is not
+required either. The worker counts one revision for it, whose notes
+are the move's, and counts it once however many starts report the same move. Where such a start meets a `workspace-prefix` hold, the
+revision is counted first and the hold ends against it, in one transaction, so the
+restoration the executor must acknowledge names the packages there are. A move that
+failed is logged with the path in the way and keeps a `workspace-prefix` hold of its
+own: the move is unfinished, so the environment would otherwise report through its
+lockfile and binding inventory a layer that is settled on this image's base when it
+is not. Which records it holds depends on how far the move got — a failure at its
+last step, writing the notes, has already written this image's records, and one
+before any record is written leaves an older image's — but neither is accounted for
+by a move the layer can report. The
+layer is the workspace's to write, so the move clears what it can and holds for what
+it cannot ([images](IMAGES.md#the-environment-outside-the-workspace-b11)). The hold
+keeps the workspace, and the way out of it is to clear what the logged reason
+names: the start that moves the layer then counts the revision and ends the hold
+against it. Putting the image the layer is on back does not end a hold whose move
+had already begun: the layer's marker says a move began, so the start under that
+image moves the layer again and ends on the same path. Where the workspace prefix
+is not required there is no continuity record to hold, and the warning is all the
+worker says.
+
 After the operator restores the original prefix, an explicit capabilities/files
 reconnect can recheck even a surviving held daemon. Only exact original identity,
 the held/current known revision and a clean journal clear the prefix-specific

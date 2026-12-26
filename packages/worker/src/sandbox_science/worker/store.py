@@ -949,12 +949,33 @@ class Store:
         )
 
     def add_revision(
-        self, environment_id: str, record: RevisionRecord, entry: EnvironmentRevision
+        self,
+        environment_id: str,
+        record: RevisionRecord,
+        entry: EnvironmentRevision,
+        *,
+        over_new_base: bool = False,
     ) -> None:
-        """Make ``record`` the environment's revision and add it to the history, together."""
+        """Make ``record`` the environment's revision and add it to the history, together.
+
+        ``over_new_base``: it differs from the revision before only by the image's base
+        under the workspace's layer. A hold on the workspace prefix that kept that revision,
+        or a restoration to it that awaits its acknowledgement, follows to this one."""
         with self._transaction():
             self.save_revision(environment_id, record)
             self.save_revision_entry(environment_id, entry)
+            if over_new_base:
+                follows = (record.revision, environment_id, record.revision - 1)
+                self._db.execute(
+                    "UPDATE package_status SET revision=? WHERE environment_id=?"
+                    " AND provision_id='workspace-prefix' AND revision=?",
+                    follows,
+                )
+                self._db.execute(
+                    "UPDATE workspace_prefixes SET restore_revision=? WHERE environment_id=?"
+                    " AND restore_revision=?",
+                    follows,
+                )
 
     def save_revision_entry(self, environment_id: str, entry: EnvironmentRevision) -> None:
         lockfile = entry.lockfile
