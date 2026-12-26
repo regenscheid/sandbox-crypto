@@ -385,7 +385,10 @@ class _Skipped:
         if none_from is not None and pos >= none_from:
             return False
         # Where the last search found no end, this one stops: only the text between them
-        # can hold one, so the searches of a text together read it once.
+        # can hold one, so the searches of a text together read it once. The stop keeps
+        # the characters an end could straddle, and a failure records the lowest position
+        # asked for. Neither can tell from this caller, which asks in order and only where
+        # an opening begins; they are the bounds for one that does not.
         stop = None if none_from is None else none_from + len(closing) - 1
         end = src.find(closing, pos + after, stop)
         if end < 0:

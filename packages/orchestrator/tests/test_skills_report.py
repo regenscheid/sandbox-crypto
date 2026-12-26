@@ -18,10 +18,12 @@ from typing import Any, Final
 
 import pytest
 from markdown_it import MarkdownIt
+from markdown_it.rules_inline import StateInline
 
 from sandbox_science.orchestrator.control import ControlError, ControlStore
 from sandbox_science.orchestrator.control.store import store_path
 from sandbox_science.orchestrator.documents import USER
+from sandbox_science.orchestrator.documents.agent_text import hidden_characters
 from sandbox_science.orchestrator.skills import (
     Fetched,
     PackFile,
@@ -31,7 +33,7 @@ from sandbox_science.orchestrator.skills import (
     snapshot,
     store,
 )
-from sandbox_science.orchestrator.skills.packs import broken_links, hidden
+from sandbox_science.orchestrator.skills.packs import _Skipped, broken_links, hidden
 from sandbox_science.testing import assert_linear
 
 SKILL = "---\nname: alpha\ndescription: Says the marker.\n---\n"
@@ -131,6 +133,33 @@ def test_a_scan_for_hidden_characters_past_its_time_says_which_files_it_left_out
 
 
 @pytest.mark.parametrize(
+    ("text", "characters"),
+    [
+        ("See ⚠️ the note.\n", 0),
+        ("Step 1️⃣ first.\n", 0),
+        ("Done \U0001f600️.\n", 0),
+        ("Warned ⚠️️ twice.\n", 1),
+        ("Keyed 1️ first.\n", 1),
+        ("run​it\n", 1),
+        ("a‮b‏c\n", 2),
+    ],
+)
+def test_the_hidden_characters_of_a_pack_are_counted_as_they_are_marked(
+    text: str, characters: int
+) -> None:
+    """The report counts a file's hidden characters without their positions, which the
+    32 MiB a pack may hold would build one tuple each for; the count must still be the
+    characters ``hidden_characters`` marks, whose cases the browser shares
+    (``hidden.fixtures.json``). The variation selector is the one character whose place
+    decides: after an emoji, or in a keycap, it asks for the colour form and is text a
+    pack may hold, so counting it would report an ordinary pack for a warning sign."""
+    found, unscanned = hidden(_files({"alpha/SKILL.md": SKILL + text}))
+    assert not unscanned
+    assert len(hidden_characters(SKILL + text)) == characters
+    assert found == ([{"path": "alpha/SKILL.md", "characters": characters}] if characters else [])
+
+
+@pytest.mark.parametrize(
     ("text", "links"),
     [
         ("<!-- [x](gone.md) -->\n", []),
@@ -168,6 +197,16 @@ def test_a_scan_for_hidden_characters_past_its_time_says_which_files_it_left_out
         ("<a=b>\n[x](x.md)\n", ["x.md"]),  # white space comes before an attribute
         ("<example> and more\n[x](x.md)\n", ["x.md"]),
         ("    <example>\n    [x](x.md)\n", []),  # an indented code block holds no link
+        # The self-closing spelling of a tag alone on its line opens that block too, and
+        # `<example/>` is what a pack writes over its example links. A `/` may follow the
+        # name at once, where the package's own expression ends the tag; inline, such a
+        # tag is skipped with what it holds, so the link beneath it is still reported.
+        ("<example/>\n[x](gone.md)\n", []),
+        ("<example/>\n[x](gone.md)\n</example>\n", []),
+        ("<br/>\n[x](gone.md)\n", []),
+        ("<picture/>\n[x](gone.md)\n\n[y](y.md)\n", ["y.md"]),
+        ("Text one<br/>\n[x](x.md)\n", ["x.md"]),
+        ('Text <a/ title="[y](gone.md)">w</a> and [z](z.md)\n', ["z.md"]),
     ],
 )
 def test_links_in_comments_and_blocks_of_html_are_not_reported(text: str, links: list[str]) -> None:
@@ -175,6 +214,52 @@ def test_links_in_comments_and_blocks_of_html_are_not_reported(text: str, links:
     (docs/SKILLS.md, docs/specs/skills.md, SK-32)."""
     found, unchecked = broken_links(_files({"alpha/SKILL.md": SKILL + text}))
     assert ([item["link"] for item in found], unchecked) == (links, [])
+
+
+@pytest.mark.parametrize(
+    ("source", "first", "second", "skipped_to"),
+    [
+        # Where a search for an end fails, the next one stops: the end an earlier opening
+        # finds may still reach the position that found none, including the end that
+        # overlaps the one character the failing search began after.
+        ("<!--  --> <!--", 10, 0, 9),
+        ("<!--x--><!--", 8, 0, 8),
+        ("<!A><!B", 4, 0, 4),
+        ("<![CDATA[x]]><![CDATA[", 13, 0, 13),
+        ("<?x?><?", 5, 0, 5),
+    ],
+)
+def test_an_opening_with_no_end_does_not_hide_an_earlier_ones(
+    source: str, first: int, second: int, skipped_to: int
+) -> None:
+    """``_Skipped`` remembers where a search found no end so that the searches of one text
+    read it once in all, however many openings never end. The memo must answer for a
+    position before that one from the text, not from the memo: markdown-it's inline pass
+    reads a source forwards, but ``parse_link_label`` looks ahead and positions do come
+    back down, and a later markdown-it that reused one source across inline tokens would
+    make this ordering ordinary. Driven here in that order, since no text makes the
+    parser take it."""
+    skipped = _Skipped()
+    state = StateInline(source, MarkdownIt("commonmark"), {}, [])
+    state.pos = first
+    assert not skipped.rule(state, False)  # nothing ends this one: the memo records it
+    assert state.pos == first
+    state.pos = second
+    assert skipped.rule(state, False), "the earlier opening's end is past the memo"
+    assert state.pos == skipped_to
+    state.pos = first  # and the memo still holds for the position that recorded it
+    assert not skipped.rule(state, False)
+
+
+@pytest.mark.parametrize("source", ["<!-->", "<!--->", "<?>", "<![CDATA[]>"])
+def test_an_opening_is_never_its_own_end(source: str) -> None:
+    """The search for an end begins after the opening, so a text whose only closing lies
+    inside it has none: `<!-->` is a comment that nothing ends, and the rule skips
+    nothing, leaving the text to be read as Markdown, as the package's rule leaves it."""
+    skipped = _Skipped()
+    state = StateInline(source, MarkdownIt("commonmark"), {}, [])
+    assert not skipped.rule(state, False)
+    assert state.pos == 0
 
 
 _HTML: Final = (
@@ -203,6 +288,11 @@ _HTML: Final = (
     "`<!--` [x](x.md) `-->`",
     "<details>",
     "</details>",
+    # A tag whose quoted value never closes, which these rules read to the next quote of
+    # the text and the package does not read as a tag at all: the one shape that leaves a
+    # target aside, which both pages name, and which no line above holds.
+    '<a ">',
+    "<a 'x>",
 )
 """Lines of HTML and links, combined into the texts of the differential check below."""
 
@@ -225,9 +315,11 @@ def test_the_import_reports_no_link_the_parser_package_leaves_aside() -> None:
     package, never less: a link reported where the package finds none is a broken link
     reported of a pack that has none (docs/SKILLS.md, docs/specs/skills.md, SK-32).
 
-    Of 15,625 texts of three such lines, the import leaves 11 targets aside that the
-    package finds, all of them under a line holding an unterminated quote (``<a ">``),
-    and finds none the package does not.
+    What they leave aside and the package does not is one shape, the tag whose quoted
+    value never closes, which these rules read to the next quote of the text: the two
+    lines of ``_HTML`` that hold one are the only ones under which a target is left aside,
+    which is asserted here rather than counted, since the count is of this alphabet alone.
+    Of the 19,683 texts of three such lines, 19 left a target aside when this was written.
     """
     reported: dict[str, tuple[list[str], list[str]]] = {}
     for combination in itertools.product(_HTML, repeat=3):
@@ -240,6 +332,13 @@ def test_the_import_reports_no_link_the_parser_package_leaves_aside() -> None:
             reported[text] = (package, links)
     extra = {text: both for text, both in reported.items() if set(both[1]) - set(both[0])}
     assert not extra, f"{len(extra)} texts hold a link the package leaves aside, as {extra}"
+    open_quote = ('<a ">', "<a 'x>")
+    elsewhere = {
+        text: both
+        for text, both in reported.items()
+        if not any(line in open_quote for line in text.split("\n"))
+    }
+    assert not elsewhere, f"{len(elsewhere)} texts leave a target aside without one, as {elsewhere}"
 
 
 def test_a_link_to_a_folder_of_the_pack_is_not_broken() -> None:

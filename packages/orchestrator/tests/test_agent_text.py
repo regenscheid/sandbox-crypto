@@ -22,6 +22,7 @@ from sandbox_science.orchestrator.documents.agent_text import (
     blank_run,
     check_agent_text,
     hidden_characters,
+    hidden_count,
     hidden_references,
     visible,
 )
@@ -44,6 +45,10 @@ def test_the_set_is_the_browsers() -> None:
 @pytest.mark.parametrize("case", FIXTURE["cases"], ids=lambda case: case["name"])
 def test_the_shared_cases(case: dict[str, Any]) -> None:
     assert [list(found) for found in hidden_characters(case["text"])] == case["hidden"]
+    # A pack's report counts them without their positions, over text too long to build a
+    # tuple for each: the count is of the same characters, the variation selector after an
+    # emoji or in a keycap (the colour form, which is text) included.
+    assert hidden_count(case["text"]) == len(case["hidden"])
 
 
 def test_a_refusal_names_the_character_and_where_it_is() -> None:
