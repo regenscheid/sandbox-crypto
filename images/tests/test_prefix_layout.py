@@ -739,7 +739,9 @@ def test_a_mover_that_waits_too_long_says_so_and_leaves_the_layer(
     assert provisioning.rebase_layer(places, identity, "rev-2", wait=0.2) is True
 
 
-@pytest.mark.parametrize("shape", ["a directory", "a link", "a socket", "no permissions"])
+@pytest.mark.parametrize(
+    "shape", ["a directory", "a link", "a link to a directory", "a socket", "no permissions"]
+)
 def test_the_lock_is_made_afresh_when_something_else_is_at_its_path(
     base: Path, tmp_path: Path, shape: str
 ) -> None:
@@ -754,24 +756,33 @@ def test_the_lock_is_made_afresh_when_something_else_is_at_its_path(
 
     own, layer, identity = _kept_pair(base, tmp_path / "lock")
     path = layer.with_name(f"{layer.name}.lock")
+    beside: Path | None = None
     if shape == "a directory":
         (path / "sub").mkdir(parents=True)
         _write(path / "sub/held")
     elif shape == "a link":
         path.symlink_to(path)  # its own target: O_NOFOLLOW would not follow it anyway
+    elif shape == "a link to a directory":
+        path.symlink_to(layer)  # is_dir(), so a clearing meant for a directory would loop
     elif shape == "a socket":
         with socket.socket(socket.AF_UNIX) as held:
             held.bind(str(path))
     else:
         _write(path, "")
         path.chmod(0o000)
-    inode = path.stat().st_ino if shape == "no permissions" else None
+        # Hold the file itself, not its number: a file system hands the number of a file it
+        # has just freed straight back to the next O_CREAT, so comparing numbers would pass
+        # about three runs in five for an unlink and a fresh file in its place. A second link
+        # to the inode cannot survive that, and ``st_nlink`` says so.
+        beside = path.with_name("held-by-another-starter")
+        os.link(path, beside)
     assert provisioning.rebase_layer(_places(own, layer), identity, "rev-2") is True
     assert path.is_file()
     assert not path.is_symlink()
     assert provisioning.layer_move(_places(own, layer)) is not None
-    if inode is not None:
-        assert path.stat().st_ino == inode
+    if beside is not None:
+        assert path.stat().st_nlink == 2
+        assert os.path.samefile(path, beside)
 
 
 def test_a_lock_path_that_cannot_be_cleared_is_reported_as_it_is(
@@ -1118,6 +1129,36 @@ def test_what_no_record_of_the_layers_claims_stays_and_the_move_says_so(
     assert (layer / "bin/bkz.py").read_bytes() == mine
 
 
+def test_an_entry_a_record_in_the_layer_claims_too_stays_and_the_move_says_so(
+    base: Path, tmp_path: Path
+) -> None:
+    """A ``RECORD`` in the layer's own site-packages claims an entry in ``bin``, the
+    interpreter's own link included, and a base package's record claims it as well. What an
+    install in the layer put there is the layer's and stays, as for a genuine pip or uv
+    install; a ``RECORD`` is a file in the layer like any other, so research code can write one
+    itself, and what that buys it is the note, not silence. Before this the entry stayed with
+    no note at all."""
+    from sandbox_science.worker import provisioning
+
+    own, layer, identity = _kept_pair(base, tmp_path / "claimed")
+    site = layer / "lib/python3.14/site-packages/mine-1.0.dist-info"
+    _write(site / "METADATA", "Metadata-Version: 2.1\nName: mine\nVersion: 1.0\n")
+    _write(site / "INSTALLER", "pip\n")
+    _write(site / "RECORD", "../../../bin/python3.14,sha256=x,1\nmine-1.0.dist-info/RECORD,,\n")
+    mine = "#!/bin/sh\necho mine\n"
+    (layer / "bin/python3.14").unlink()
+    _write(layer / "bin/python3.14", mine)
+    places = _places(own, layer)
+    assert provisioning.rebase_layer(places, identity, "rev-2") is True
+    move = provisioning.layer_move(places)
+    assert move is not None
+    assert (layer / "bin/python3.14").read_text() == mine
+    assert move["notes"] == [
+        "bin/python3.14, which a distribution installed in the layer claims, stays: this"
+        " image's own file of that name is not what runs"
+    ]
+
+
 def test_a_patched_entry_of_a_package_this_image_has_unchanged_is_noted_as_lost(
     base: Path, tmp_path: Path
 ) -> None:
@@ -1162,7 +1203,8 @@ def test_the_move_notes_say_how_many_of_them_the_marker_leaves_out(
 ) -> None:
     """The marker holds as many notes as its caps allow, and the last of them says how many
     are left out: those dropped, and the one it takes the place of unless there is none to
-    take. The line fits the caps too, so the marker a start reads is never over them."""
+    take. The line counting them is measured against the byte cap as well, so the marker a
+    start reads is never over either cap."""
     from sandbox_science.worker import provisioning
 
     places = provisioning.Places(str(tmp_path / "conda-meta"), ())
@@ -1171,11 +1213,18 @@ def test_the_move_notes_say_how_many_of_them_the_marker_leaves_out(
     assert len(found) == provisioning.MAX_LAYER_NOTES
     assert found[-1] == "and 5 more such notes"  # the four dropped, and the one it replaces
     assert len(json.dumps(found)) <= provisioning.MAX_LAYER_NOTES_BYTES
-    # A cap that leaves room for no note at all counts the notes it drops, and no more.
+    # A byte cap that admits some of the notes but not all: what is measured is the line the
+    # marker holds, which is shorter than the note it replaces, and not the notes alone. Each
+    # of these twenty is 106 characters, so measuring the notes alone would keep one fewer.
+    monkeypatch.setattr(provisioning, "MAX_LAYER_NOTES_BYTES", 600)
+    found = provisioning._move_notes(places, {}, set(), [], shadowing)
+    assert len(found) == 6
+    assert found[-1] == "and 15 more such notes"
+    assert len(json.dumps(found)) == 576
+    assert len(json.dumps(found)) <= provisioning.MAX_LAYER_NOTES_BYTES
+    # And a cap too small for even that line keeps nothing, rather than one line over the cap.
     monkeypatch.setattr(provisioning, "MAX_LAYER_NOTES_BYTES", 20)
-    assert provisioning._move_notes(places, {}, set(), [], shadowing[:3]) == [
-        "and 3 more such notes"
-    ]
+    assert provisioning._move_notes(places, {}, set(), [], shadowing[:3]) == []
 
 
 def test_a_move_is_reported_though_the_layer_holds_a_record_no_reader_can_parse(
@@ -1214,6 +1263,26 @@ def _in_the_way(layer: Path, shape: str) -> Path:
         shutil.rmtree(path)
         _write(path)
         return path
+    # Not only the leaf: a directory the move's paths lead through can be a file or a link to
+    # nowhere too, and then every write below it fails rather than the one.
+    container = {
+        "a file at bin": layer / "bin",
+        "a file at lib": layer / "lib",
+        "a file at the interpreter's lib": layer / "lib/python3.14",
+        "a link to nowhere at the interpreter's lib": layer / "lib/python3.14",
+    }.get(shape)
+    if container is not None:
+        shutil.rmtree(container)
+        if shape.startswith("a link"):
+            container.symlink_to(layer / "lib/gone")
+        else:
+            _write(container)
+        return container
+    if shape == "a link to a directory":  # at an entry a copy of a base record claims
+        path = layer / "bin/python3.14"
+        path.unlink()
+        path.symlink_to(layer / "conda-meta")
+        return path
     path = {
         "a record's path": layer / "conda-meta/gmp-6.3.0-h1.json",
         "the pins": layer / "conda-meta/pinned",
@@ -1246,15 +1315,21 @@ def _in_the_way(layer: Path, shape: str) -> Path:
         "an entry a record claims",
         "a stray of the move's own",
         "a deep tree",
+        "a file at bin",
+        "a file at lib",
+        "a file at the interpreter's lib",
+        "a link to nowhere at the interpreter's lib",
+        "a link to a directory",
     ],
 )
-def test_nothing_research_code_leaves_in_the_layer_stops_a_later_move(
+def test_a_shape_the_move_can_clear_in_the_layer_does_not_stop_a_later_move(
     base: Path, tmp_path: Path, shape: str
 ) -> None:
-    """Research code writes the layer, and nothing it leaves there may stop every later move:
-    whatever stands where the move must write is cleared, wherever that is, and the layer ends
-    as a move nothing was in the way of leaves it. A directory research code made unwritable
-    included, since it owns what it made so."""
+    """What research code leaves where the move must write is cleared there, at a leaf and at
+    the directories the path leads through alike, and the layer ends as a move nothing was in
+    the way of leaves it. A directory research code made unwritable included, since it owns
+    what it made so. What the move cannot clear is held instead, with the path in the way as
+    the reason (``test_a_shape_the_move_cannot_clear_holds_the_environment``)."""
     from sandbox_science.worker import provisioning
 
     whole_base, whole, identity = _kept_pair(base, tmp_path / "whole")
@@ -1297,6 +1372,48 @@ def test_a_move_says_what_stopped_it_when_what_is_in_the_way_cannot_be_cleared(
 
 def _reraise(step: object, path: str, error: BaseException) -> None:
     raise error
+
+
+@pytest.mark.parametrize(
+    "shape", ["unwritable", "the folder above it", "unreadable", "not about permissions"]
+)
+def test_clearing_a_directory_research_code_shut(tmp_path: Path, shape: str) -> None:
+    """A directory in the way of the move is removed through the permissions research code took
+    from it. Removing an entry needs the permissions of the directory holding it, so the parent
+    is given them back too, and the step that failed is taken again; where the tree's own root
+    is what failed that parent is the layer's ``bin``, outside the tree. One it cannot even list
+    gets its permissions back as well, but walking into a directory is not a step a path alone
+    can take again, so the clearing ends with the permission error naming that path -- which
+    the start reports, and the start after it removes the tree. A failure that is not about
+    permissions is raised as it is, with no step taken again."""
+    from sandbox_science.worker import provisioning
+
+    folder = tmp_path / "bin"
+    tree = folder / "in-the-way"
+    (tree / "sub").mkdir(parents=True)
+    _write(tree / "sub/held")
+    if shape == "not about permissions":
+        taken: list[str] = []
+        with pytest.raises(OSError, match="a device of its own"):
+            provisioning._clear_again(taken.append, str(tree), OSError("a device of its own"))
+        assert taken == []
+        return
+    if shape == "unwritable":
+        (tree / "sub").chmod(0o500)  # its entry cannot be removed until it is writable again
+    elif shape == "the folder above it":
+        folder.chmod(0o500)  # the tree's own root cannot be removed until its parent is
+    else:
+        (tree / "sub").chmod(0o000)  # it cannot even be listed
+    if shape == "unreadable":
+        with pytest.raises(PermissionError) as info:
+            provisioning._clear(tree)
+        assert str(tree / "sub") in str(info.value)
+        # The permissions are back, so the start after it clears the tree.
+        provisioning._clear(tree)
+    else:
+        provisioning._clear(tree)
+    assert not tree.exists()
+    assert os.access(folder, os.W_OK)
 
 
 def test_a_seeded_layer_a_failed_command_repaired_is_still_accounted_for(
@@ -1343,6 +1460,41 @@ def test_a_seeded_layer_a_failed_command_repaired_is_still_accounted_for(
     # A start that reports no such move leaves the environment held, as any change in the
     # layer's own packages that nothing accounts for does.
     assert prefix_continuity.base_changed(prefix, known, prefix_continuity.LayerMove()) is False
+
+
+def test_a_shape_the_move_cannot_clear_holds_the_environment(
+    base: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The permissions research code takes from a directory the move writes *into* are not
+    given back: the layer is the workspace's, and the platform clears what stands at a path it
+    writes, not every way the workspace can shut a directory of its own. So the move ends
+    naming the file it could not write -- not the temporary it writes it as, which says nothing
+    of why -- the start reports that the layer stays over its old base, and the worker holds the
+    environment for it rather than letting the layer serve the old base's records
+    (prefix_continuity.accept, test_prefix_continuity.py). Putting the permissions back is the
+    operator's way out, and the next start moves the layer."""
+    from sandbox_science.worker import prefix_continuity, provisioning
+    from sandbox_science.worker.executor import rebase
+
+    layer, identity = _kept_layer_on_rebuilt_base(base, tmp_path)
+    places = _places(base, layer)
+    state = provisioning.State(tmp_path / "state")
+    monkeypatch.setattr(sys, "prefix", str(layer))
+    (layer / "conda-meta").chmod(0o500)
+    held = rebase(places, state)
+    assert "the layer stays over its old base" in capsys.readouterr().err
+    assert held is not None
+    reason = str(held["error"])
+    assert str(layer / "conda-meta") in reason
+    assert provisioning.MOVE_FILES not in reason
+    # That report is what the worker holds the environment on, with the reason in its log.
+    assert prefix_continuity.LayerMove.read(held).error == reason
+    assert provisioning.over_another_base(layer, identity) is True
+    (layer / "conda-meta").chmod(0o755)
+    moved = rebase(places, state)
+    assert moved is not None
+    assert "error" not in moved
+    assert json.loads((layer / layout.LAYER_MARKER).read_text())["identity"] == identity
 
 
 def test_the_executor_leaves_the_layer_while_a_package_command_holds_the_environment(

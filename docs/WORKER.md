@@ -814,8 +814,15 @@ required either. The worker counts one revision for it, whose notes
 are the move's, and counts it once however many starts report the same move. Where such a start meets a `workspace-prefix` hold, the
 revision is counted first and the hold ends against it, in one transaction, so the
 restoration the executor must acknowledge names the packages there are. A move that
-failed is logged as a warning and noted on that revision: the environment runs with
-the records of an older image's base until a later start moves the layer.
+failed is logged with the path in the way and keeps a `workspace-prefix` hold of its
+own: the environment would otherwise run with the records of an older image's base,
+and report them through its lockfile and binding inventory as this image's. The
+layer is the workspace's to write, so the move clears what it can and holds for what
+it cannot ([images](IMAGES.md#the-environment-outside-the-workspace-b11)). The hold
+keeps the workspace either way out: clear what the logged reason names, or put the
+image the layer is on back, and the start that moves the layer counts the revision
+and ends the hold against it. Where the workspace prefix is not required there is no
+continuity record to hold, and the warning is all the worker says.
 
 After the operator restores the original prefix, an explicit capabilities/files
 reconnect can recheck even a surviving held daemon. Only exact original identity,

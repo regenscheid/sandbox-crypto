@@ -77,9 +77,15 @@ class PackageChanges:
         makes, and to no later one."""
         move = prefix_continuity.LayerMove.read(channel.hello.get("layer_rebase"))
         if move.error is not None:
+            # The move happens in the sandbox, where no operator looks, so this line is where
+            # the path in the way is named. Where the workspace prefix is required, ``accept``
+            # holds the environment for it rather than letting it serve those records.
             _log.warning(
                 "environment %s: its layer could not be moved onto the image's base, so its"
-                " package records may be an older image's: %s",
+                " package records are an older image's: %s. Clear what that names in the"
+                " workspace, or put the image its layer is on back, and the next start moves"
+                " the layer; where the workspace prefix is required the environment waits on a"
+                " workspace-prefix hold until one does",
                 environment_id,
                 move.error,
             )

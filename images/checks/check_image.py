@@ -546,8 +546,10 @@ class Checks:
         (LAYER / link).unlink()
 
         def restore() -> None:
-            """The layer as the image wrote it, whether or not the move got that far: the
-            twenty-odd checks after this one run on this layer."""
+            """Put back what this check forged, whatever the start did: the twenty-odd checks
+            after this one run on this layer. A move that failed part way has given the layer's
+            copies of base records ``COPY_TIME`` and rewritten ``conda-meta/pinned``; those are
+            the move's own writes, not this check's, and stay as it left them."""
             marker.write_bytes(written)
             stale.write_bytes(held)
             script.write_bytes(copied)

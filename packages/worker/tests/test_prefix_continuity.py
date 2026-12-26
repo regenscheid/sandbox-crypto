@@ -330,40 +330,71 @@ def test_a_held_workspace_whose_image_changed_under_it_counts_its_packages_and_i
 
 
 @pytest.mark.parametrize("half", ["as it was", "settled before it failed"])
-def test_a_layer_that_could_not_be_moved_is_logged_and_noted_on_its_revision(
+def test_a_layer_that_could_not_be_moved_is_logged_and_held_until_a_start_moves_it(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, half: str
 ):
-    """The move happens where no operator looks, so its failure travels in hello: the worker
-    logs it and the environment's revision says the records may be an older image's. A move
-    that failed after it had settled the layer's copies leaves a half the worker does not
-    know, which the halves it names account for: the environment keeps running, with that
-    note, rather than waiting on a hold."""
+    """A layer that could not be moved runs on the records of an older image's base, which the
+    lockfile and the binding inventory would report as this image's. The move clears what it
+    can of whatever the workspace left in its way and the layer is the workspace's to write, so
+    the rest ends here: the worker logs the path in the way, which is the operator's way back,
+    and holds the environment. The start that moves the layer counts the revision and ends the
+    hold against it, whether the half the layer reads then is the recorded one or one the move
+    settled and only its report accounts for."""
     worker = Worker(tmp_path)
     try:
+        worker.hello(description(LAYER_A, seeded=SEEDED, base=SEEDED), LAYER_A)
+        assert worker.revision().revision == 0
         with caplog.at_level("WARNING"):
             worker.hello(
                 description(LAYER_A, seeded=SEEDED, base=SEEDED),
                 LAYER_A,
-                layer_rebase={"error": "[Errno 28] no space left on device", "notes": ["lost"]},
+                NEXT,
+                layer_rebase={
+                    "error": "[Errno 13] Permission denied: '/opt/sandbox-science/conda-meta'",
+                    "notes": ["lost"],
+                },
             )
         assert "could not be moved onto the image's base" in caplog.text
-        assert "no space left on device" in caplog.text
-        # Revision 0 keeps no notes: it is the packages as first seen, not a change.
+        assert "/opt/sandbox-science/conda-meta" in caplog.text
+        assert "workspace-prefix hold" in caplog.text
+        # The last revision known good is kept, and nothing of the failed move is counted.
+        assert worker.store.package_status("env") == ("needs_recovery", "workspace-prefix", 0)
         assert worker.revision().revision == 0
+        # A later start moves the layer: the revision is counted and the hold ends against it.
         rebuilt = ("1" * 16 if half == "as it was" else "9" * 16) + REBUILT[:16]
+        rebase = {"base": REBUILT, "before": ["1" * 16], "notes": ["jq 1.8 stays"]}
         worker.hello(
             description(rebuilt, seeded=REBUILT, base=REBUILT),
             rebuilt,
             NEXT,
-            layer_rebase={"before": ["1" * 16], "error": "[Errno 30] Read-only file system"},
+            layer_rebase=rebase,
         )
         assert worker.store.package_status("env") is None
+        assert (worker.revision().revision, worker.revision().fingerprint) == (1, rebuilt)
         entry = worker.store.revision_entry("env", 1)
         assert entry is not None
-        assert entry.notes == (
-            "the environment's package records may name an older image's versions: they could"
-            " not be moved onto this image's ([Errno 30] Read-only file system)",
+        assert entry.notes == ("jq 1.8 stays",)
+    finally:
+        worker.store.close()
+
+
+def test_a_held_layer_is_let_go_when_the_image_it_is_on_comes_back(tmp_path: Path):
+    """The operator's other way back: put the image the layer is on back. No move is due then,
+    so the start reports no failure and the prefix reads as the revision the hold kept, which
+    ends it with the workspace as it was."""
+    worker = Worker(tmp_path)
+    try:
+        worker.hello(description(LAYER_A, seeded=SEEDED, base=SEEDED), LAYER_A)
+        worker.hello(
+            description(LAYER_A, seeded=SEEDED, base=SEEDED),
+            LAYER_A,
+            NEXT,
+            layer_rebase={"error": "[Errno 20] Not a directory: '/opt/sandbox-science/lib'"},
         )
+        assert worker.store.package_status("env") == ("needs_recovery", "workspace-prefix", 0)
+        worker.hello(description(LAYER_A, seeded=SEEDED, base=SEEDED), LAYER_A, NEXT)
+        assert worker.store.package_status("env") is None
+        assert worker.revision().revision == 0
     finally:
         worker.store.close()
 

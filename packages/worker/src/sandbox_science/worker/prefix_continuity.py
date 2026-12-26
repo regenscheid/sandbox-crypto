@@ -40,7 +40,9 @@ class LayerMove:
     notes: tuple[str, ...] = ()
     """For the revision the move makes, or the failure makes."""
     error: str | None = None
-    """Why the layer could not be moved: it still runs, with the old base's records."""
+    """Why the layer could not be moved, naming the path in the way where there is one. It
+    still runs, with the old base's records, so where the workspace prefix is required
+    ``accept`` holds the environment until a start moves it."""
 
     @classmethod
     def read(cls, raw: object) -> LayerMove:
@@ -170,16 +172,27 @@ def accept(
     """Whether hello may establish a baseline; a surviving daemon reconciles by replay.
 
     False also means a durable hold when layout, identity or a replacement daemon's
-    actual packages changed. A current revision always outranks old hello state:
-    legitimate managed revisions need not refresh this continuity record.
+    actual packages changed, and when the start says its layer could not be moved onto this
+    image's base: the environment is then running on an older image's package records, which
+    the lockfile and the binding inventory would report as this image's. The move clears what
+    it can of whatever the workspace left in its way, and the layer is the workspace's to
+    write, so what it cannot clear ends here rather than quietly (provisioning.rebase_layer).
+    A current revision always outranks old hello state: legitimate managed revisions need not
+    refresh this continuity record.
 
     A prefix hold ends when the prefix is back as it was, or as it was but for the image's
     base. For the latter ``revise`` counts the fingerprint as a revision first, to which the
-    hold follows (``Store.add_revision``), so that it ends against the packages there are.
+    hold follows (``Store.add_revision``), so that it ends against the packages there are. A
+    hold for a layer that could not be moved ends the same way, at the start that moves it:
+    the operator's way back is to clear what the logged reason names, or to put the image the
+    layer is on back, and either keeps the workspace.
     """
     try:
         prefix = PrefixDescription.model_validate(raw)
     except ValidationError:
+        hold(store, environment_id)
+        return False
+    if move.error is not None:
         hold(store, environment_id)
         return False
     previous = store.workspace_prefix(environment_id)
