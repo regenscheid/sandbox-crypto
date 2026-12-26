@@ -184,8 +184,10 @@ def accept(
     base. For the latter ``revise`` counts the fingerprint as a revision first, to which the
     hold follows (``Store.add_revision``), so that it ends against the packages there are. A
     hold for a layer that could not be moved ends the same way, at the start that moves it:
-    the operator's way back is to clear what the logged reason names, or to put the image the
-    layer is on back, and either keeps the workspace.
+    the operator's way back is to clear what the logged reason names, which keeps the
+    workspace. Putting the image the layer is on back does not end that hold where the move
+    had begun, since the layer's marker says a move began and the start under the old image
+    moves it again and ends on the same path (provisioning.rebase_layer).
     """
     try:
         prefix = PrefixDescription.model_validate(raw)

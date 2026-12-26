@@ -378,23 +378,54 @@ def test_a_layer_that_could_not_be_moved_is_logged_and_held_until_a_start_moves_
         worker.store.close()
 
 
-def test_a_held_layer_is_let_go_when_the_image_it_is_on_comes_back(tmp_path: Path):
-    """The operator's other way back: put the image the layer is on back. No move is due then,
-    so the start reports no failure and the prefix reads as the revision the hold kept, which
-    ends it with the workspace as it was."""
+def test_a_held_layer_is_not_let_go_when_the_image_it_is_on_comes_back(tmp_path: Path):
+    """Putting the image the layer is on back does not end this hold. A move that failed inside
+    the layer has already written ``"moving"`` in the marker, so the start under the old image
+    finds a move due all the same, works through the layer again and ends on the same path: it
+    reports a failure again and the environment stays held. Clearing what the logged reason
+    names is the way out, and the start that moves the layer ends the hold against the packages
+    there are, whichever base it moved onto.
+
+    The errors here are the ones a real rollback reports (containers, minimal f10a1e64 to
+    0cf3c22b5 and back, the layer's ``conda-meta`` at 0o500);
+    images/tests/test_prefix_layout.py drives that rollback through ``executor.rebase``."""
     worker = Worker(tmp_path)
     try:
         worker.hello(description(LAYER_A, seeded=SEEDED, base=SEEDED), LAYER_A)
+        rebuilt = "1" * 16 + REBUILT[:16]
+        worker.hello(
+            description(rebuilt, seeded=SEEDED, base=REBUILT),
+            rebuilt,
+            NEXT,
+            layer_rebase={
+                "error": "[Errno 13] Permission denied:"
+                " '/opt/sandbox-science/conda-meta/tornado-6.6.2-py314hfe1a184_0.json'"
+            },
+        )
+        assert worker.store.package_status("env") == ("needs_recovery", "workspace-prefix", 0)
+        # The image the layer is on is put back. The move is still due, and ends on the pins
+        # this time, the first path it writes in a conda-meta it still cannot write.
         worker.hello(
             description(LAYER_A, seeded=SEEDED, base=SEEDED),
             LAYER_A,
             NEXT,
-            layer_rebase={"error": "[Errno 20] Not a directory: '/opt/sandbox-science/lib'"},
+            layer_rebase={
+                "error": "[Errno 13] Permission denied: '/opt/sandbox-science/conda-meta/pinned'"
+            },
         )
         assert worker.store.package_status("env") == ("needs_recovery", "workspace-prefix", 0)
-        worker.hello(description(LAYER_A, seeded=SEEDED, base=SEEDED), LAYER_A, NEXT)
-        assert worker.store.package_status("env") is None
         assert worker.revision().revision == 0
+        # The permissions are put back instead: the next start moves the layer onto the base it
+        # runs over, which settles the layer's own half, and the hold ends against it.
+        settled = "9" * 16 + SEEDED[:16]
+        worker.hello(
+            description(settled, seeded=SEEDED, base=SEEDED),
+            settled,
+            NEXT,
+            layer_rebase={"base": SEEDED, "before": ["1" * 16], "notes": []},
+        )
+        assert worker.store.package_status("env") is None
+        assert (worker.revision().revision, worker.revision().fingerprint) == (1, settled)
     finally:
         worker.store.close()
 

@@ -819,10 +819,13 @@ own: the environment would otherwise run with the records of an older image's ba
 and report them through its lockfile and binding inventory as this image's. The
 layer is the workspace's to write, so the move clears what it can and holds for what
 it cannot ([images](IMAGES.md#the-environment-outside-the-workspace-b11)). The hold
-keeps the workspace either way out: clear what the logged reason names, or put the
-image the layer is on back, and the start that moves the layer counts the revision
-and ends the hold against it. Where the workspace prefix is not required there is no
-continuity record to hold, and the warning is all the worker says.
+keeps the workspace, and the way out of it is to clear what the logged reason
+names: the start that moves the layer then counts the revision and ends the hold
+against it. Putting the image the layer is on back does not end a hold whose move
+had already begun: the layer's marker says a move began, so the start under that
+image moves the layer again and ends on the same path. Where the workspace prefix
+is not required there is no continuity record to hold, and the warning is all the
+worker says.
 
 After the operator restores the original prefix, an explicit capabilities/files
 reconnect can recheck even a surviving held daemon. Only exact original identity,

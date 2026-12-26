@@ -1593,11 +1593,31 @@ def _as_directory(target: Path, root: Path) -> None:
     if target.is_dir():
         return
     for place in (*reversed(target.parents), target):
-        if place.is_dir() or place == root or root not in place.parents:
+        if place.is_dir() or root not in place.parents:
             continue
         with contextlib.suppress(OSError):
             os.unlink(place)
     target.mkdir(parents=True, exist_ok=True)
+
+
+@contextlib.contextmanager
+def _writing(target: Path) -> Generator[None]:
+    """Name ``target``, the file the move was writing, where a write fails on the temporary of
+    the move's own name it writes it as: that name says nothing of why, and where the directory
+    holding it is what research code shut, it names a path that does not exist at all. A start
+    reports this and an operator acts on it (``rebase_layer``).
+
+    Only then. The failing name is the temporary where ``exc.filename`` is it (a write or a
+    rename of it) or ``exc.filename2`` is (a link made to it). Every other failure is raised as
+    it is, since it already names what it was about: the file or the directory in the way, which
+    the temporary's path under it would misname."""
+    try:
+        yield
+    except OSError as exc:
+        names = [name for name in (exc.filename, exc.filename2) if isinstance(name, str)]
+        if not any(MOVE_FILES in os.path.basename(name) for name in names):
+            raise
+        raise type(exc)(exc.errno, exc.strerror, str(target)) from exc
 
 
 def _write_through(
@@ -1605,33 +1625,33 @@ def _write_through(
 ) -> None:
     """Write one of the move's files whole, in place of whatever stands at ``target``."""
     _clear(target)
-    try:
+    with _writing(target):
         _replace(target, data, mode, prefix=MOVE_FILES, time_ns=time_ns)
-    except OSError as exc:
-        # Name the file the move was writing, not the temporary it writes it as: where the
-        # directory holding it is what research code shut, the temporary's name says nothing
-        # of why. A start reports this and an operator acts on it (``rebase_layer``).
-        raise type(exc)(exc.errno, exc.strerror, str(target)) from exc
 
 
 def _make_entry(base: Path, layer: Path, relative: str) -> None:
     """The layer's entry for the base's ``relative``, whole or not at all, in place of what
     is there: a copy of a script, else a link. The entry's own directories come first, since
     a file or a dangling link at ``bin`` or ``lib`` would stop the write as surely as one at
-    the entry itself."""
+    the entry itself.
+
+    A link is the greater part of what a move writes -- 184 of the 212 entries a minimal
+    layer holds in ``bin`` and ``lib``, 1,128 of crypto-base's 1,295 -- so both branches name
+    the entry, not the temporary."""
     source, target = base / relative, layer / relative
     _as_directory(target.parent, layer)
-    if _script(source):
-        mode = stat.S_IMODE(source.stat().st_mode)
-        _write_through(target, source.read_bytes(), mode)
-        return
-    temporary = target.with_name(MOVE_FILES + target.name)
-    _clear(temporary)
-    _clear(target)
-    with contextlib.suppress(FileNotFoundError):
-        temporary.unlink()
-    temporary.symlink_to(source)
-    os.replace(temporary, target)
+    with _writing(target):
+        if _script(source):
+            mode = stat.S_IMODE(source.stat().st_mode)
+            _write_through(target, source.read_bytes(), mode)
+            return
+        temporary = target.with_name(MOVE_FILES + target.name)
+        _clear(temporary)
+        _clear(target)
+        with contextlib.suppress(FileNotFoundError):
+            temporary.unlink()
+        temporary.symlink_to(source)
+        os.replace(temporary, target)
 
 
 def _write_copy(layer: Path, name: str, slim: Mapping[str, object]) -> None:
@@ -1794,9 +1814,14 @@ def rebase_layer(
     raises as itself, naming the path: the start reports that the layer stays over its old base
     (executor.rebase) and the worker holds the environment with that reason, instead of serving
     an older image's package records as though they were this image's
-    (prefix_continuity.accept). Both ways out of the hold keep the workspace: clear what the
-    reason names, or put the image the layer is on back, and a later start moves the layer and
-    ends the hold.
+    (prefix_continuity.accept). The way out of the hold keeps the workspace: clear what the
+    reason names, and a later start moves the layer and ends the hold. Putting the image the
+    layer is on back does not end it where the move had begun. ``_begin_move`` writes
+    ``moving`` before anything inside the layer can fail, and a marker that says so is over
+    another base whatever image it runs under (``over_another_base``), so the start under the
+    old image moves the layer again and ends on the same path. Where a move never began -- the
+    lock, which is taken before any of this -- there is nothing to retry, and the old image
+    leaves the layer over the base it names with no move due.
     """
     layer = Path(places.conda_meta).parent
     if places.base_prefix is None or not over_another_base(layer, identity):
@@ -1815,6 +1840,13 @@ def _move_layer(places: Places, layer: Path, base: Path, identity: str, revision
     if not below:
         raise OSError(errno.ENOENT, "no package records", str(base / "conda-meta"))
     meta = layer / "conda-meta"
+    for folder in (meta, layer / "bin", layer / "lib"):
+        # The directories every path the move writes leads through: the records and the pins
+        # lead through conda-meta, the entries through bin and lib, and a regular file, a link
+        # to nowhere or a FIFO at any of them stops every write below it rather than the one.
+        # An entry's own directories are made again where it is written (``_make_entry``);
+        # these are made here, since nothing else reaches conda-meta.
+        _as_directory(folder, layer)
     for folder in (layer, meta, layer / "bin", layer / "lib"):
         # NotADirectoryError beside it: research code can put a file where one of these
         # belongs, and the write path makes it a directory again (``_as_directory``).
@@ -1901,12 +1933,16 @@ def _move_layer(places: Places, layer: Path, base: Path, identity: str, revision
             if here and known.get(relative) in unchanged:
                 changed.append(relative)
             missing.append(relative)
-    # A ``RECORD`` in the layer's own site-packages claims an entry too, and may claim one a
-    # base package's record claims as well: what pip or uv installed there is the layer's and
+    # A ``RECORD`` in the layer's own site-packages claims an entry too, whether or not a copy
+    # of a base record claims it as well: what pip or uv installed there is the layer's and
     # stays, so this image's file of that name is not what runs either. A genuine install is
     # what this is for, and the layer is research code's to write, so the entry stays whoever
-    # wrote the RECORD -- but it is never silent about it.
-    for relative in sorted((pip & known.keys() & entries) - set(installed)):
+    # wrote the RECORD -- but it is never silent about it, and a RECORD naming an entry no base
+    # record claims (g6k's scripts, in crypto-base) buys no silence either: the loop above
+    # passes over it because the RECORD put it in ``theirs``, so it is noted here. An entry a
+    # Conda record of the layer's own already accounts for is left out, since the package it
+    # installed is noted by name (``_move_notes``) and one fact earns one note.
+    for relative in sorted((pip & entries) - set(installed)):
         if not _has_entry(base, layer, relative) and os.path.lexists(layer / relative):
             claimed.append(relative)
 

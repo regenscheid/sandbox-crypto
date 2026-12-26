@@ -5,6 +5,7 @@ and records. The images' builds run it on the real prefix and check the result."
 
 from __future__ import annotations
 
+import errno
 import importlib.metadata
 import importlib.util
 import json
@@ -1122,10 +1123,28 @@ def test_what_no_record_of_the_layers_claims_stays_and_the_move_says_so(
     # sympy's script is the layer's copy of a base package's, which the copy's record names:
     # it follows that package, or the record would name a version that is not what runs.
     assert (layer / "bin/sympy-tool").read_text().endswith("# 1.15.0\n")
-    # A base that dropped the distribution altogether leaves the script as it is, as before.
+    # A ``RECORD`` the workspace writes for that same entry buys the note, not silence: no copy
+    # of a base record claims bin/bkz.py, so the loop that makes the shadowing note passes over
+    # it once a RECORD in the layer claims it, and the note is made for the claim instead.
+    site = layer / "lib/python3.14/site-packages/mine-1.0.dist-info"
+    _write(site / "METADATA", "Metadata-Version: 2.1\nName: mine\nVersion: 1.0\n")
+    _write(site / "INSTALLER", "pip\n")
+    _write(site / "RECORD", "../../../bin/bkz.py,sha256=x,1\nmine-1.0.dist-info/RECORD,,\n")
     shutil.rmtree(base / "lib/python3.14/site-packages/g6k-0.1.3.dist-info")
-    (base / "bin/bkz.py").unlink()
+    _distribution(base, "g6k", "0.1.4", "bkz.py", "bkz_tour_once_more()")
     assert provisioning.rebase_layer(places, layout.base_identity(base), "rev-3") is True
+    move = provisioning.layer_move(places)
+    assert move is not None
+    assert (layer / "bin/bkz.py").read_bytes() == mine
+    assert move["notes"] == [
+        "bin/bkz.py, which a distribution installed in the layer claims, stays: this image's"
+        " own file of that name is not what runs"
+    ]
+    shutil.rmtree(site)
+    # A base that dropped the distribution altogether leaves the script as it is, as before.
+    shutil.rmtree(base / "lib/python3.14/site-packages/g6k-0.1.4.dist-info")
+    (base / "bin/bkz.py").unlink()
+    assert provisioning.rebase_layer(places, layout.base_identity(base), "rev-4") is True
     assert (layer / "bin/bkz.py").read_bytes() == mine
 
 
@@ -1156,6 +1175,36 @@ def test_an_entry_a_record_in_the_layer_claims_too_stays_and_the_move_says_so(
     assert move["notes"] == [
         "bin/python3.14, which a distribution installed in the layer claims, stays: this"
         " image's own file of that name is not what runs"
+    ]
+    # Where a Conda record of the layer's own claims the entry as well, that install is noted
+    # by name and the entry is not noted a second time: one fact earns one note.
+    own, layer, identity = _kept_pair(base, tmp_path / "installed")
+    site = layer / "lib/python3.14/site-packages/mine-1.0.dist-info"
+    _write(site / "METADATA", "Metadata-Version: 2.1\nName: mine\nVersion: 1.0\n")
+    _write(site / "INSTALLER", "pip\n")
+    _write(site / "RECORD", "../../../bin/python3.14,sha256=x,1\nmine-1.0.dist-info/RECORD,,\n")
+    _write(
+        layer / "conda-meta/mine-1.0-0.json",
+        json.dumps(
+            {
+                "name": "mine",
+                "version": "1.0",
+                "build": "0",
+                "files": ["bin/python3.14"],
+                "depends": ["nothing-here 2.0"],
+            }
+        ),
+    )
+    (layer / "bin/python3.14").unlink()
+    _write(layer / "bin/python3.14", mine)
+    places = _places(own, layer)
+    assert provisioning.rebase_layer(places, identity, "rev-2") is True
+    move = provisioning.layer_move(places)
+    assert move is not None
+    assert (layer / "bin/python3.14").read_text() == mine
+    assert move["notes"] == [
+        "mine 1.0, installed in the layer, needs nothing-here 2.0, which neither the layer nor"
+        " the new base has"
     ]
 
 
@@ -1268,6 +1317,9 @@ def _in_the_way(layer: Path, shape: str) -> Path:
     container = {
         "a file at bin": layer / "bin",
         "a file at lib": layer / "lib",
+        "a file at conda-meta": layer / "conda-meta",
+        "a link to nowhere at conda-meta": layer / "conda-meta",
+        "a FIFO at conda-meta": layer / "conda-meta",
         "a file at the interpreter's lib": layer / "lib/python3.14",
         "a link to nowhere at the interpreter's lib": layer / "lib/python3.14",
     }.get(shape)
@@ -1275,6 +1327,8 @@ def _in_the_way(layer: Path, shape: str) -> Path:
         shutil.rmtree(container)
         if shape.startswith("a link"):
             container.symlink_to(layer / "lib/gone")
+        elif shape.startswith("a FIFO"):
+            os.mkfifo(container)
         else:
             _write(container)
         return container
@@ -1347,6 +1401,51 @@ def test_a_shape_the_move_can_clear_in_the_layer_does_not_stop_a_later_move(
     assert provisioning.rebase_layer(places, identity, "rev-2") is False
 
 
+@pytest.mark.parametrize(
+    "shape", ["a file at conda-meta", "a link to nowhere at conda-meta", "a FIFO at conda-meta"]
+)
+def test_a_shape_at_conda_meta_does_not_stop_a_later_move(
+    base: Path, tmp_path: Path, shape: str
+) -> None:
+    """``conda-meta`` is the directory every record and the pins lead through, and no entry's
+    write reaches it, so the move makes it a directory itself (``_as_directory`` in
+    ``_move_layer``) as it does ``bin`` and ``lib``. Before this, a regular file, a dangling
+    link and a FIFO there each blocked every later move for good: measured on three consecutive
+    starts in containers on both profiles (minimal and crypto-base, f10a1e64 to 0cf3c22b5),
+    which left the layer without a single record.
+
+    What goes with the records is the layer's claim on its entries: one no record of the
+    layer's claims is the layer's own, so a copy it holds for a script this image changed stays
+    with a note, as any file of the layer's own does, and the record the move writes leaves it
+    out. Everything else is this image's again."""
+    from sandbox_science.worker import provisioning
+
+    own, layer, identity = _kept_pair(base, tmp_path / shape.replace(" ", "-"))
+    places = _places(own, layer)
+    blocked = _in_the_way(layer, shape)
+    assert provisioning.rebase_layer(places, identity, "rev-2") is True
+    assert provisioning.over_another_base(layer, identity) is False
+    assert blocked.is_dir()
+    assert not blocked.is_symlink()
+    # Every record of this image's base, and the pins, written again.
+    assert sorted(path.name for path in (layer / "conda-meta").glob("*.json")) == sorted(
+        path.name for path in (own / "conda-meta").glob("*.json")
+    )
+    assert (layer / "conda-meta/pinned").read_text() == "gmp==6.3.0=h1\npython==3.14.8=h0\n"
+    assert os.readlink(layer / "lib/libgmp.so.10.5.0") == str(own / "lib/libgmp.so.10.5.0")
+    assert (layer / "bin/newpkg-tool").read_text().endswith("# 2.0\n")
+    # The copy of the script this image changed is the layer's own now, and the move says so.
+    assert (layer / "bin/sympy-tool").read_text().endswith("# 1.14.0\n")
+    assert _record_of(layer / "conda-meta/sympy-1.15.0-0.json")["files"] == []
+    move = provisioning.layer_move(places)
+    assert move is not None
+    assert move["notes"] == [
+        "bin/sympy-tool, which no record of the layer's claims, stays: this image's own file of"
+        " that name is not what runs"
+    ]
+    assert provisioning.rebase_layer(places, identity, "rev-2") is False
+
+
 def test_a_move_says_what_stopped_it_when_what_is_in_the_way_cannot_be_cleared(
     base: Path, tmp_path: Path
 ) -> None:
@@ -1372,6 +1471,69 @@ def test_a_move_says_what_stopped_it_when_what_is_in_the_way_cannot_be_cleared(
 
 def _reraise(step: object, path: str, error: BaseException) -> None:
     raise error
+
+
+@pytest.mark.parametrize("entry", ["a link", "a script"])
+def test_a_write_that_fails_names_the_entry_the_move_was_writing(
+    base: Path, tmp_path: Path, entry: str
+) -> None:
+    """The move writes each entry as a temporary of its own name and renames it into place. A
+    workspace that has shut the directory it writes into gets the entry's own path, not that
+    temporary, which says nothing of why, and not the base's file it was linking to. A link is
+    the greater part of what a move writes (184 of the 212 entries a minimal layer holds in
+    ``bin`` and ``lib``), and only the copied scripts were named before this: containers
+    reported ``PermissionError [Errno 13]
+    Permission denied: '/opt/sandbox-science-base/lib/libatomic.so' ->
+    '/opt/sandbox-science/lib/.sandbox-science-move-libatomic.so'`` for a link, byte for byte on
+    both commits of the round before (minimal f10a1e64 to 0cf3c22b5)."""
+    from sandbox_science.worker import provisioning
+
+    own, layer, identity = _kept_pair(base, tmp_path / entry.replace(" ", "-"))
+    # A link to a library the workspace deleted, and a script of a package the rebuild brought.
+    relative = "lib/libgmp.so.10.5.0" if entry == "a link" else "bin/newpkg-tool"
+    if entry == "a link":
+        (layer / relative).unlink()
+    folder = (layer / relative).parent
+    folder.chmod(0o500)
+    try:
+        with pytest.raises(PermissionError) as info:
+            provisioning.rebase_layer(_places(own, layer), identity, "rev-2")
+    finally:
+        folder.chmod(0o755)
+    assert str(info.value).endswith(f"'{layer / relative}'"), str(info.value)
+    assert provisioning.MOVE_FILES not in str(info.value)
+    assert str(own) not in str(info.value)
+    # The directory is writable again, so the next start moves the layer.
+    assert provisioning.rebase_layer(_places(own, layer), identity, "rev-2") is True
+    assert os.path.lexists(layer / relative)
+
+
+def test_a_failure_about_something_other_than_the_moves_temporary_is_raised_as_it_is(
+    tmp_path: Path,
+) -> None:
+    """The move's own temporary is renamed to the file the move was writing, and nothing else
+    is: a failure that already names what it was about -- the file or the directory in the way
+    -- keeps that name, since a record's path under a file that stands where ``conda-meta``
+    belongs names nothing that can exist. The round before this renamed every failure, and
+    containers reported ``FileExistsError [Errno 17] File exists:
+    '/opt/sandbox-science/conda-meta/_openmp_mutex-4.5-20_gnu.json'`` for a regular file, a
+    dangling link and a FIFO at the layer's ``conda-meta``, where ``mkdir`` had named the
+    directory in the way. ``_move_layer`` makes that directory now (``_as_directory``), and a
+    shape that reaches a write even so reports itself."""
+    from sandbox_science.worker import provisioning
+
+    blocking = tmp_path / "conda-meta"
+    _write(blocking)  # as research code can leave it, where the repair does not reach
+    target = blocking / "tornado-6.6.2-py314hfe1a184_0.json"
+    with pytest.raises(FileExistsError) as info, provisioning._writing(target):
+        provisioning._replace(target, b"{}", prefix=provisioning.MOVE_FILES)
+    assert str(info.value).endswith(f"'{blocking}'"), str(info.value)
+    assert str(target) not in str(info.value)
+    # And the temporary itself is renamed to the file the move was writing.
+    temporary = tmp_path / f"{provisioning.MOVE_FILES}tornado.json"
+    with pytest.raises(PermissionError) as denied, provisioning._writing(target):
+        raise PermissionError(errno.EACCES, "Permission denied", str(temporary))
+    assert str(denied.value).endswith(f"'{target}'")
 
 
 @pytest.mark.parametrize(
@@ -1485,8 +1647,11 @@ def test_a_shape_the_move_cannot_clear_holds_the_environment(
     assert "the layer stays over its old base" in capsys.readouterr().err
     assert held is not None
     reason = str(held["error"])
-    assert str(layer / "conda-meta") in reason
     assert provisioning.MOVE_FILES not in reason
+    # The record the move was writing, by its own name: the directory holding it would say
+    # which directory is shut but not what the move could not write.
+    written = {str(layer / "conda-meta" / path.name) for path in (base / "conda-meta").glob("*")}
+    assert any(reason.endswith(f"'{name}'") for name in written), reason
     # That report is what the worker holds the environment on, with the reason in its log.
     assert prefix_continuity.LayerMove.read(held).error == reason
     assert provisioning.over_another_base(layer, identity) is True
@@ -1495,6 +1660,81 @@ def test_a_shape_the_move_cannot_clear_holds_the_environment(
     assert moved is not None
     assert "error" not in moved
     assert json.loads((layer / layout.LAYER_MARKER).read_text())["identity"] == identity
+
+
+def test_the_image_the_layer_is_on_coming_back_does_not_let_go_of_a_held_layer(
+    base: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Putting the image the layer is on back is no way out of the hold, and nothing says it is
+    (docs/IMAGES.md, docs/WORKER.md, package_changes.hello). ``_begin_move`` writes ``moving``
+    in the marker before anything inside the layer can fail, and a marker that says so is over
+    another base whatever image it runs under, so the start under the old image works through
+    the layer again and ends on the same path. Only clearing what the reason names ends it, and
+    then the start moves the layer onto the base it runs over, old or new.
+
+    Measured the same way in containers (minimal f10a1e64 to 0cf3c22b5 and back, uid 1000, a
+    read-only root): two further starts under the image the layer is on each ended
+    ``PermissionError ... '/opt/sandbox-science/conda-meta/pinned'``."""
+    from sandbox_science.worker import provisioning
+    from sandbox_science.worker.executor import rebase
+
+    layer, _ = _kept_layer_on_rebuilt_base(base, tmp_path)
+    old = tmp_path / "old-base"
+    old_identity = layout.base_identity(old)
+    state = provisioning.State(tmp_path / "state")
+    monkeypatch.setattr(sys, "prefix", str(layer))
+    (layer / "conda-meta").chmod(0o500)
+    held = rebase(_places(base, layer), state)
+    assert held is not None
+    assert "error" in held
+    # The image is put back: the layer still says a move began, so one is still due here.
+    assert provisioning.over_another_base(layer, old_identity) is True
+    again = rebase(_places(old, layer), state)
+    assert again is not None
+    reason = str(again["error"])
+    assert str(layer / "conda-meta") in reason
+    assert "the layer stays over its old base" in capsys.readouterr().err
+    assert provisioning.over_another_base(layer, old_identity) is True
+    assert json.loads((layer / layout.LAYER_MARKER).read_text())["moving"] is True
+    # Clearing what the reason names is the way out, under the old image as under the new.
+    (layer / "conda-meta").chmod(0o755)
+    moved = rebase(_places(old, layer), state)
+    assert moved is not None
+    assert "error" not in moved
+    assert moved["base"] == old_identity
+    assert json.loads((layer / layout.LAYER_MARKER).read_text())["identity"] == old_identity
+    assert (layer / "bin/sympy-tool").read_text().endswith("# 1.14.0\n")
+
+
+def test_making_a_directory_for_the_move_touches_nothing_at_or_above_the_layer(
+    tmp_path: Path,
+) -> None:
+    """``_as_directory`` takes the layer as an explicit root and replaces what stands at the
+    directories below it that the move's paths lead through. At the root itself and above it,
+    it unlinks nothing: the layer is the platform's to lay out, the workspace around it is not.
+    A path that leads through what the workspace keeps there raises from ``mkdir``, naming it,
+    and that file is still there afterwards."""
+    from sandbox_science.worker import provisioning
+
+    root = tmp_path / "prefix"
+    (root / "lib").mkdir(parents=True)
+    beside = tmp_path / "beside"  # a file of the workspace's own, next to the layer
+    _write(beside, "the workspace's")
+    with pytest.raises(NotADirectoryError):
+        provisioning._as_directory(beside / "python3.14/site-packages", root)
+    assert beside.is_file()
+    assert beside.read_text() == "the workspace's"
+    # And a file at the layer's own path: the move's directories are below it, never it.
+    shut = tmp_path / "shut"
+    _write(shut, "the workspace's too")
+    with pytest.raises(NotADirectoryError):
+        provisioning._as_directory(shut / "conda-meta", shut)
+    assert shut.is_file()
+    assert shut.read_text() == "the workspace's too"
+    # Below the root it does replace what is in the way, leaf and directories alike.
+    (root / "lib/python3.14").symlink_to(root / "gone")
+    provisioning._as_directory(root / "lib/python3.14/site-packages", root)
+    assert (root / "lib/python3.14/site-packages").is_dir()
 
 
 def test_the_executor_leaves_the_layer_while_a_package_command_holds_the_environment(
