@@ -1544,13 +1544,32 @@ def _clear(target: Path) -> None:
     research code writes the layer, so one it leaves in the way of a name the move writes
     would otherwise stop every later move for good; one it made unwritable is given its
     permissions back and removed (``_clear_again``), and one it made unreadable gets them back
-    for the next start. What cannot be cleared raises here, naming the path, instead of
+    for the next start. What cannot be cleared raises here, naming the path (``_clear_named``
+    names it on the releases whose ``rmtree`` does not), instead of
     reaching the write as an error about something else: a start reports it and the environment
     is held for it (``rebase_layer``).
     """
     if target.is_symlink() or not target.is_dir():
         return
-    shutil.rmtree(target, onexc=_clear_again)
+    shutil.rmtree(target, onexc=_clear_named)
+
+
+def _clear_named(step: Callable[..., object], path: str, error: BaseException) -> None:
+    """``_clear_again`` with the failing path named in whatever it raises.
+
+    ``shutil.rmtree`` takes a directory's entries through its descriptor, so the error of an
+    entry it cannot remove names that entry alone -- ``'held'``, not the path it is at -- and a
+    start would report a name that says nothing of where it is. CPython names the path itself
+    from 3.13 (``shutil._rmtree_safe_fd``) and 3.12 does so only where the tree's own root
+    failed, so this names it on every release the platform is tested on. The path ``rmtree``
+    passes here is the full one on all of them.
+    """
+    try:
+        _clear_again(step, path, error)
+    except OSError as raised:
+        if not os.path.isabs(str(raised.filename or "")):
+            raised.filename = path
+        raise
 
 
 def _clear_again(step: Callable[..., object], path: str, error: BaseException) -> None:
