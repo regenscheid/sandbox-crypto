@@ -333,8 +333,10 @@ def test_a_held_workspace_whose_image_changed_under_it_counts_its_packages_and_i
 def test_a_layer_that_could_not_be_moved_is_logged_and_held_until_a_start_moves_it(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, half: str
 ):
-    """A layer that could not be moved runs on the records of an older image's base, which the
-    lockfile and the binding inventory would report as this image's. The move clears what it
+    """A layer that could not be moved has an unfinished move, which the lockfile and the
+    binding inventory would report as settled on this image's base; its records are an older
+    image's where the move failed before it wrote any, and this image's where it failed at the
+    notes, its last step, and neither is accounted for. The move clears what it
     can of whatever the workspace left in its way and the layer is the workspace's to write, so
     the rest ends here: the worker logs the path in the way, which is the operator's way back,
     and holds the environment. The start that moves the layer counts the revision and ends the

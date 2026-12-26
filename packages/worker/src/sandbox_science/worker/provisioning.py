@@ -1561,8 +1561,9 @@ def _clear_again(step: Callable[..., object], path: str, error: BaseException) -
 
     Removing an entry needs the permissions of the directory holding it, so the parent is given
     them back too. Where the tree's own root is what failed, that parent is outside the tree --
-    the layer's ``bin``, ``lib`` or ``conda-meta``, which the move writes into anyway, and
-    which the workspace's own user could chmod itself."""
+    the layer's ``bin``, ``lib`` or ``conda-meta``, which the move writes into anyway, or, for a
+    directory at the lock path, the workspace's own root, which is the one place above the layer
+    this reaches. Either is a directory the workspace's own user could chmod itself."""
     if not isinstance(error, PermissionError):
         raise error
     for name in (path, os.path.dirname(path)):
@@ -1812,20 +1813,22 @@ def rebase_layer(
     clearing reaches -- the permissions taken off a directory the move writes into, among the
     shapes known today -- and a move is never claimed to be beyond that. What it cannot use
     raises as itself, naming the path: the start reports that the layer stays over its old base
-    (executor.rebase) and the worker holds the environment with that reason, instead of serving
-    an older image's package records as though they were this image's
-    (prefix_continuity.accept). The way out of the hold keeps the workspace: clear what the
-    reason names, and a later start moves the layer and ends the hold. Putting the image the
+    (executor.rebase) and the worker holds the environment with that reason, instead of
+    reporting as settled on this image's base a layer whose move is unfinished
+    (prefix_continuity.accept). Which records such a layer holds depends on how far the move
+    got: a failure at its last step, the notes, leaves this image's, and one before any record
+    is written leaves an older image's. The way out of the hold keeps the workspace: clear what
+    the reason names, and a later start moves the layer and ends the hold. Putting the image the
     layer is on back does not end it where the move had begun. ``_begin_move`` writes ``moving``
     as the move's first step, and a marker that says so is over another base whatever image it
     runs under (``over_another_base``), so the start under the old image moves the layer again
-    and ends on the same path. Four steps come before that marker, and a failure at any of them
-    leaves no marker at all: the lock, taken before any of this; the directories the move's
-    paths lead through, made again at the top of ``_move_layer``; the sweep of what a killed
-    start left at the move's own names; and the write of the marker itself, which is inside the
-    layer like every other write and is where a shut layer root ends the move. There is nothing
-    to retry then: the old image leaves the layer over the base it names with no move due, and
-    the hold ends at that start.
+    and ends on the same path. A failure at any step before that marker leaves no marker at all:
+    the environment's package lock and the layer's own lock, taken before any of this; the
+    base's records, read before the layer's; the directories the move's paths lead through, made
+    again at the top of ``_move_layer``; the sweep of what a killed start left at the move's own
+    names; and the write of the marker itself, which is inside the layer like every other write
+    and is where a shut layer root ends the move. There is nothing to retry then: the old image
+    leaves the layer over the base it names with no move due, and the hold ends at that start.
     """
     layer = Path(places.conda_meta).parent
     if places.base_prefix is None or not over_another_base(layer, identity):

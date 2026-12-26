@@ -815,8 +815,12 @@ are the move's, and counts it once however many starts report the same move. Whe
 revision is counted first and the hold ends against it, in one transaction, so the
 restoration the executor must acknowledge names the packages there are. A move that
 failed is logged with the path in the way and keeps a `workspace-prefix` hold of its
-own: the environment would otherwise run with the records of an older image's base,
-and report them through its lockfile and binding inventory as this image's. The
+own: the move is unfinished, so the environment would otherwise report through its
+lockfile and binding inventory a layer that is settled on this image's base when it
+is not. Which records it holds depends on how far the move got — a failure at its
+last step, writing the notes, has already written this image's records, and one
+before any record is written leaves an older image's — but neither is accounted for
+by a move the layer can report. The
 layer is the workspace's to write, so the move clears what it can and holds for what
 it cannot ([images](IMAGES.md#the-environment-outside-the-workspace-b11)). The hold
 keeps the workspace, and the way out of it is to clear what the logged reason

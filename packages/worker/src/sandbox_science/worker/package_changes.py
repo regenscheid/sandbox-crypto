@@ -84,16 +84,21 @@ class PackageChanges:
             # (provisioning.rebase_layer). Of the rollback it says only what holds for both: a
             # move that had begun is made again under the old image and ends on the same path,
             # so the hold may stay; one that failed before the marker was written leaves nothing
-            # due there and the hold ends at that start. Where the workspace prefix is required,
-            # ``accept`` holds the environment for it rather than letting it serve those records.
+            # due there and the hold ends at that start. Of the records it says only ``may``: a
+            # move that fails at its last step, writing the notes, has already written every
+            # record, entry and pin of this image's base, so the layer then holds this image's
+            # records and not an older image's. What is wrong in every case is that the move is
+            # unfinished -- the marker says a move began and no notes account for it -- which is
+            # what the hold is for. Where the workspace prefix is required, ``accept`` holds the
+            # environment for that rather than letting it report the layer as settled.
             _log.warning(
-                "environment %s: its layer could not be moved onto the image's base, so its"
-                " package records are an older image's: %s. Clear what that names in the"
-                " workspace and the next start moves the layer; putting the image its layer is"
-                " on back may leave this in place, since a move that had already begun is made"
-                " again under that image and ends on the same path. Where the workspace prefix"
-                " is required the environment waits on a workspace-prefix hold until a start"
-                " moves the layer",
+                "environment %s: its layer could not be moved onto the image's base, so the move"
+                " is unfinished and what the layer reports of its packages may be an older"
+                " image's: %s. Clear what that names in the workspace and the next start moves"
+                " the layer; putting the image its layer is on back may leave this in place,"
+                " since a move that had already begun is made again under that image and ends on"
+                " the same path. Where the workspace prefix is required the environment waits on"
+                " a workspace-prefix hold until a start moves the layer",
                 environment_id,
                 move.error,
             )

@@ -173,10 +173,14 @@ def accept(
 
     False also means a durable hold when layout, identity or a replacement daemon's
     actual packages changed, and when the start says its layer could not be moved onto this
-    image's base: the environment is then running on an older image's package records, which
-    the lockfile and the binding inventory would report as this image's. The move clears what
-    it can of whatever the workspace left in its way, and the layer is the workspace's to
-    write, so what it cannot clear ends here rather than quietly (provisioning.rebase_layer).
+    image's base: the move is then unfinished -- the marker says a move began and no notes
+    account for it -- so the lockfile and the binding inventory would report as settled a
+    layer that is not, and whose records may be an older image's. How much of the move was
+    done decides which: a failure at its last step, writing the notes, leaves this image's
+    records in the layer; one before any record is written leaves the older image's. The move
+    clears what it can of whatever the workspace left in its way, and the layer is the
+    workspace's to write, so what it cannot clear ends here rather than quietly
+    (provisioning.rebase_layer).
     A current revision always outranks old hello state: legitimate managed revisions need not
     refresh this continuity record.
 
