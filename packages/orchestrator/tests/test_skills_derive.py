@@ -423,7 +423,7 @@ def test_a_link_of_any_scheme_is_no_broken_file() -> None:
     )
     from sandbox_science.orchestrator.skills.packs import broken_links
 
-    assert broken_links(files) == [{"path": "alpha/SKILL.md", "link": "missing.md"}]
+    assert broken_links(files) == ([{"path": "alpha/SKILL.md", "link": "missing.md"}], [])
 
 
 async def test_a_charged_answer_that_is_no_completion_still_counts(

@@ -20,6 +20,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
+import yaml
 
 from sandbox_science.orchestrator import cli
 from sandbox_science.orchestrator.control import ControlError, migrations
@@ -318,12 +319,39 @@ def test_an_archive_that_lists_a_path_twice_is_refused(tmp_path: Path) -> None:
         ("description: d\nx: .nan", "not finite"),
         ("description: d\nx: {2001-01-01: y}", "key that is not text"),
         ("description: d\nx: {1: y}", "key that is not text"),
+        ('description: d\nx: !!int ""', "not valid YAML"),
+        ("description: d\nx: !!bool maybe", "not valid YAML"),
+        ("description: d\nx: !!timestamp soon", "not valid YAML"),
+        pytest.param("description: d\nx: 1" + ":59" * 200 + ".5", "not valid YAML", id="float"),
+        pytest.param("description: d\nx: 0x" + "f" * 4000, "not valid YAML", id="hexadecimal"),
+        # The scanner raises before any value is made: an OverflowError on Python 3.12.
+        pytest.param(
+            'description: d\nx: "\\UFFFFFFFF"', "not valid YAML", id="escape-past-a-c-int"
+        ),
     ],
 )
 def test_front_matter_is_read_strictly(front: str, reason: str) -> None:
     found = read_skill("alpha", f"---\nname: alpha\n{front}\n---\nbody\n".encode())
     assert isinstance(found, str)
     assert reason in found
+
+
+@pytest.mark.parametrize("raised", [OverflowError, ValueError, RecursionError, TypeError])
+def test_front_matter_whose_loader_raises_is_reported_on_every_version(
+    monkeypatch: pytest.MonkeyPatch, raised: type[BaseException]
+) -> None:
+    """PyYAML's scanner raises on its own, before any value is made, and what it raises
+    depends on the interpreter: for an escape past a C int (``"\\UFFFFFFFF"``) an
+    ``OverflowError`` on Python 3.12 and a ``ValueError`` on 3.13 and 3.14. The case above
+    therefore guards the ``OverflowError`` on 3.12 alone, which a pull request does not
+    run, so this one makes the loader raise each on whatever version runs it."""
+
+    def raising(*_: object, **__: object) -> object:
+        raise raised("from the loader")
+
+    monkeypatch.setattr(yaml, "load", raising)
+    found = read_skill("alpha", b"---\nname: alpha\ndescription: d\n---\nbody\n")
+    assert found == "the front matter is not valid YAML without aliases"
 
 
 def test_white_space_in_front_matter_text_becomes_single_spaces() -> None:

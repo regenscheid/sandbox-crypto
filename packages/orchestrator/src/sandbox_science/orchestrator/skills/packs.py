@@ -14,17 +14,26 @@ import json
 import math
 import posixpath
 import re
+import time
 import urllib.parse
+from bisect import bisect_left
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Final, cast
 
 import yaml
 from markdown_it import MarkdownIt
+from markdown_it.rules_block import StateBlock
+from markdown_it.rules_block.html_block import HTML_SEQUENCES, html_block
+from markdown_it.rules_inline import StateInline
 from markdown_it.token import Token
 
+from sandbox_science.orchestrator.control import ControlError
+from sandbox_science.orchestrator.control.errors import UNAVAILABLE
 from sandbox_science.orchestrator.documents.agent_text import (
     CHIPS,
     hidden_characters,
+    hidden_count,
     is_hidden,
     newlines,
     visible,
@@ -38,6 +47,9 @@ MAX_BODY_BYTES: Final = 64 * 1024
 MAX_FRONT_MATTER: Final = 16 * 1024
 MAX_DESCRIPTION: Final = 1024
 MAX_METADATA_BYTES: Final = 16 * 1024
+SKILL_SECONDS: Final = 30.0
+"""The processor time a pack's front matter may take to read. That of 4,096 ordinary
+skills takes about 1 s, and that of one, 1 KiB made to be slow, a third of it."""
 SHORT: Final = 300
 """A skill's short description, derived or the user's, at most."""
 TOPIC: Final = 60
@@ -70,6 +82,8 @@ class Snapshot:
 
 
 def snapshot(fetched: Fetched) -> Snapshot:
+    """A pack's skills, read within ``SKILL_SECONDS``, and its files."""
+    limit = time.thread_time() + SKILL_SECONDS
     skills: list[Skill] = []
     excluded: list[Skipped] = []
     for file in fetched.files:
@@ -79,6 +93,9 @@ def snapshot(fetched: Fetched) -> Snapshot:
         if not directory:
             excluded.append({"path": file.path, "reason": "a skill has a directory of its own"})
             continue
+        if time.thread_time() > limit:
+            took = f"reading the pack's front matter took over {SKILL_SECONDS:g} s"
+            raise ControlError(UNAVAILABLE, took)
         found = read_skill(directory, file.content)
         if isinstance(found, Skill):
             skills.append(found)
@@ -131,7 +148,7 @@ def read_skill(directory: str, content: bytes) -> Skill | str:
         fields = cast(dict[str, object], _clean(cast(object, data), "the front matter"))
     except _RefusedError as refused:
         return str(refused)
-    except (yaml.YAMLError, RecursionError, ValueError, TypeError):
+    except (yaml.YAMLError, RecursionError, ValueError, TypeError, OverflowError):
         return "the front matter is not valid YAML without aliases"
     name, description = fields.pop("name", None), fields.pop("description", None)
     if not isinstance(name, str) or not NAME.fullmatch(name):
@@ -177,6 +194,13 @@ def body(text: str) -> str:
     return found[2] if found is not None else text
 
 
+HIDDEN_SECONDS: Final = 2.0
+"""The processor time the scan for a pack's hidden characters may take, as the check of
+its links has (``LINK_SECONDS``). A pack of 32 MiB, the most one holds, takes about 0.1 s
+of ordinary text, and 11 s of variation selectors, whose every place must be read to say
+whether it selects an emoji."""
+
+
 def served(text: str) -> str:
     """Pack text as a run is given it: line ends made line feeds, as kept text's are, then
     each hidden character, and each that can pass for other text, written as its code
@@ -184,53 +208,194 @@ def served(text: str) -> str:
     return visible(newlines(text))
 
 
-def hidden(files: tuple[PackFile, ...]) -> list[dict[str, Any]]:
-    """The text files with hidden characters, and how many each has, for the report."""
+def hidden(files: tuple[PackFile, ...]) -> tuple[list[dict[str, Any]], list[str]]:
+    """The text files with hidden characters, and how many each has, for the report; then
+    the files not scanned, once the scan had taken ``HIDDEN_SECONDS``. A pack of 32 MiB of
+    variation selectors, within every other limit, took 11 s of a worker thread."""
+    limit = time.thread_time() + HIDDEN_SECONDS
     found: list[dict[str, Any]] = []
+    unscanned: list[str] = []
     for file in files:
         try:
             text = file.content.decode()
         except UnicodeDecodeError:
             continue  # binary: read as such, never shown as text
-        if count := len(hidden_characters(newlines(text))):  # a CR line end is no secret
+        if time.thread_time() > limit:
+            unscanned.append(file.path)
+            continue
+        if count := hidden_count(newlines(text)):  # a CR line end is no secret
             found.append({"path": file.path, "characters": count})
-    return found
+    return found, unscanned
 
 
 _SCHEME: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
 """A URI's scheme, as ``https:``, ``mailto:``, ``data:`` or ``tel:`` start one."""
 _LINKED: Final = (".md", ".markdown", ".txt")
 """The files whose relative links the report checks: the Markdown a skill links from."""
+LINK_SECONDS: Final = 2.0
+"""The processor time the check of a pack's links may take. Markdown as people write it
+takes about 0.2 s a MiB, and text made to be slow a hundred times that."""
+_TAG: Final = r"</?[A-Za-z][A-Za-z0-9-]*(?:[\s/](?:\"[^\"]*\"|'[^']*'|[^<>\"'])*)?>"
+"""One HTML tag, open or closing, read in one pass: each alternative of what follows the
+name begins with a character of its own (a quote or neither quote), so the expression
+never reads a character twice, where the package's own takes twice as long for each
+attribute more. A quoted value may hold ``<`` and ``>``, as in ``<a title="a > b">``."""
+_TAG_AT: Final = re.compile(_TAG)
+_LETTER: Final = re.compile(r"[A-Za-z]")
+_TAG_ALONE: Final = re.compile(_TAG + r"\s*")
+"""A line that holds one tag alone, which opens a block of HTML up to the next empty line
+and ends no paragraph (CommonMark's seventh kind, as in ``<example>``)."""
 
 
-def broken_links(files: tuple[PackFile, ...]) -> list[dict[str, Any]]:
+class _LateError(Exception):
+    """The check of a pack's links has taken its time."""
+
+
+def broken_links(files: tuple[PackFile, ...]) -> tuple[list[dict[str, Any]], list[str]]:
     """Each relative link or image in the pack's Markdown that names no file of the
     snapshot (SK-32), as written, with the file that has it; and the file the link would
-    find if case did not count, since a loader that matches case finds no other."""
+    find if case did not count, since a loader that matches case finds no other. Then the
+    files whose links were not checked, once the check had taken ``LINK_SECONDS``."""
+    limit = time.thread_time() + LINK_SECONDS
+
+    def late(*_: object) -> bool:
+        if time.thread_time() > limit:
+            raise _LateError
+        return False
+
     paths = {file.path for file in files}
-    folded: dict[str, str] = {path.casefold(): path for path in sorted(paths)}
-    folders = {path.rsplit("/", i)[0] for path in paths for i in range(1, path.count("/") + 1)}
+    ordered = sorted(paths)
+    folded: dict[str, str] = {path.casefold(): path for path in ordered}
     found: list[dict[str, Any]] = []
-    parser = MarkdownIt("commonmark")
+    unchecked: list[str] = []
+    parser = _link_parser(late)
     for file in files:
         if not file.path.lower().endswith(_LINKED):
             continue
         try:
-            text = file.content.decode()
+            late()
+            links = _targets(parser.parse(newlines(file.content.decode())))
         except UnicodeDecodeError:
             continue
-        for href in dict.fromkeys(_targets(parser.parse(newlines(text)))):
+        except _LateError:
+            unchecked.append(file.path)
+            continue
+        for href in dict.fromkeys(links):
             target = urllib.parse.unquote(href.partition("#")[0].partition("?")[0])
             if not target or _SCHEME.match(href) or href.startswith(("#", "/")):
                 continue  # a URI of any scheme names no file of the pack
             where = posixpath.normpath(posixpath.join(posixpath.dirname(file.path), target))
-            if where in paths or where in folders:
+            at = bisect_left(ordered, f"{where}/")  # the folder's first file, if it is one
+            if where in paths or (at < len(ordered) and ordered[at].startswith(f"{where}/")):
                 continue
             item = {"path": file.path, "link": href[:200]}
             if (near := folded.get(where.casefold())) is not None:
                 item["differs_by_case_from"] = near
             found.append(item)
-    return found
+    return found, unchecked
+
+
+def _link_parser(late: Callable[..., bool]) -> MarkdownIt:
+    """A CommonMark parser that asks ``late`` before each step. It reads HTML with
+    expressions and searches that read the text once: the package's own expression for a
+    tag can take twice as long for each attribute more, and nothing stops it. A comment,
+    CDATA, a processing instruction, a declaration, a tag and a block of HTML hold no
+    link, as in CommonMark."""
+    parser = MarkdownIt("commonmark")
+    alt = ["paragraph", "reference", "blockquote"]
+    parser.block.ruler.at("html_block", _html_block, {"alt": alt})
+    parser.block.ruler.before("code", "late", late, {"alt": [*alt, "list"]})
+    parser.inline.ruler.at("html_inline", _Skipped().rule)
+    parser.inline.ruler.before("text", "late", late)
+    return parser
+
+
+def _html_block(state: StateBlock, start: int, end: int, silent: bool) -> bool:
+    """The package's rule, with ``_TAG_ALONE`` in place of the package's expression for a
+    line that holds one tag alone, the one kind that cannot end a paragraph. A line the
+    expression does not take, which the package's own would, is read as Markdown."""
+    options = cast(dict[str, object], state.md.options)
+    if state.is_code_block(start) or not options.get("html"):
+        return False  # the package's own guards, which its rule applies after ours
+    line = state.src[state.bMarks[start] + state.tShift[start] : state.eMarks[start]]
+    if not line.startswith("<"):
+        return False
+    if any(ends and opening.search(line) for opening, _, ends in HTML_SEQUENCES):
+        return html_block(state, start, end, silent)
+    if silent or not _TAG_ALONE.fullmatch(line):
+        return False  # asked whether it ends a paragraph, this kind of block does not
+    at = start + 1
+    while at < end and state.sCount[at] >= state.blkIndent:
+        if not state.src[state.bMarks[at] + state.tShift[at] : state.eMarks[at]]:
+            break  # the block ends before the empty line, as the package's rule ends it
+        at += 1
+    state.line = at
+    token = state.push("html_block", "", 0)
+    token.map = [start, at]
+    token.content = state.getLines(start, at, state.blkIndent, True)
+    return True
+
+
+class _Skipped:
+    """The HTML in a paragraph that the package's own rule leaves aside, skipped: a
+    comment, CDATA, a processing instruction, a declaration and a tag, all of which hold
+    no link, as in CommonMark.
+
+    The package finds each with one expression whose tag alternative can take twice as
+    long for each attribute more. These read a tag with ``_TAG_AT`` and find the others'
+    ends with ``str.find``, which reads each character once. A text whose openings never
+    end costs one pass over it for each kind, however many it holds: where a search finds
+    no end there is none later either, so the next search stops where that one began.
+
+    It leaves aside a little more than the package: a comment holding ``--``, which the
+    package's expression refuses, ends at the first ``-->`` here, and a tag such as
+    ``<a "x">`` is taken as one. Leaving more aside reports fewer links, never more.
+    """
+
+    _ENDS: Final = (("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>"))
+
+    def __init__(self) -> None:
+        self._src = ""
+        self._none: dict[str, int] = {}
+
+    def rule(self, state: StateInline, silent: bool) -> bool:
+        """Skip what starts at ``state.pos``, as the package's rule does, pushing no token
+        of it: nothing a token of HTML holds is a link of the pack."""
+        src, pos = state.src, state.pos
+        options = cast(dict[str, object], state.md.options)
+        if not src.startswith("<", pos) or not options.get("html"):
+            return False  # the package's own guard, which its rule applies first too
+        for opening, closing in self._ENDS:
+            if src.startswith(opening, pos):
+                return self._skip(state, len(opening), closing)
+        if src.startswith("<!", pos) and _LETTER.match(src, pos + 2) is not None:
+            return self._skip(state, 2, ">")  # a declaration, as ``<!DOCTYPE html>``
+        if (found := _TAG_AT.match(src, pos)) is None:
+            return False
+        state.pos = found.end()
+        return True
+
+    def _skip(self, state: StateInline, after: int, closing: str) -> bool:
+        """Skip from ``state.pos``, whose opening is ``after`` characters long, past the
+        next ``closing``; nothing when the text holds none."""
+        src, pos = state.src, state.pos
+        if src is not self._src:
+            self._src, self._none = src, {}
+        none_from = self._none.get(closing)
+        if none_from is not None and pos >= none_from:
+            return False
+        # Where the last search found no end, this one stops: only the text between them
+        # can hold one, so the searches of a text together read it once. The stop keeps
+        # the characters an end could straddle, and a failure records the lowest position
+        # asked for. Neither can tell from this caller, which asks in order and only where
+        # an opening begins; they are the bounds for one that does not.
+        stop = None if none_from is None else none_from + len(closing) - 1
+        end = src.find(closing, pos + after, stop)
+        if end < 0:
+            self._none[closing] = pos if none_from is None else min(none_from, pos)
+            return False
+        state.pos = end + len(closing)
+        return True
 
 
 def _targets(tokens: list[Token]) -> list[str]:

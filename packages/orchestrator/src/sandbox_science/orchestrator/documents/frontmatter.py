@@ -83,12 +83,25 @@ uses a macro with one, KaTeX could define macros that the browser's check does n
 
 
 class NoAliases(yaml.SafeLoader):
-    """The safe loader, refusing aliases."""
+    """The safe loader, refusing aliases. What it raises for a value it makes is a
+    ``YAMLError`` or a ``ValueError``, not whatever its reading ran into. Its scanner
+    raises on its own, before any value is made, and on Python 3.12 an ``OverflowError``
+    for an escape past a C int (``"\\UFFFFFFFF"``), so every caller catches that too."""
 
     def compose_node(self, parent: Any, index: Any) -> Any:
         if self.check_event(yaml.AliasEvent):
             raise yaml.YAMLError("aliases are not allowed in front matter")
         return super().compose_node(parent, index)
+
+    def construct_object(self, node: Any, deep: bool = False) -> Any:
+        try:
+            value: object = cast(Any, super()).construct_object(node, deep=deep)
+        except (ArithmeticError, AttributeError, LookupError) as exc:  # as for !!int ""
+            kind = node.tag.rpartition(":")[2]
+            raise yaml.YAMLError(f"a value cannot be read as {kind}") from exc
+        if isinstance(value, int):
+            str(value)  # refuses one in hexadecimal as long as it refuses one in decimal
+        return value
 
 
 @dataclass(frozen=True)
@@ -108,7 +121,7 @@ def read_front_matter(content: str) -> FrontMatter:
         )
     try:
         data: object = yaml.load(content, Loader=NoAliases)  # noqa: S506 - a safe loader
-    except (yaml.YAMLError, RecursionError, ValueError) as exc:
+    except (yaml.YAMLError, RecursionError, ValueError, OverflowError) as exc:
         return FrontMatter(problems=(f"the front matter is not YAML: {str(exc)[:200]}",))
     if data is None:
         return FrontMatter()
