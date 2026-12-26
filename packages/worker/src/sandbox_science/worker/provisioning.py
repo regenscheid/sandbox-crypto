@@ -1816,12 +1816,16 @@ def rebase_layer(
     an older image's package records as though they were this image's
     (prefix_continuity.accept). The way out of the hold keeps the workspace: clear what the
     reason names, and a later start moves the layer and ends the hold. Putting the image the
-    layer is on back does not end it where the move had begun. ``_begin_move`` writes
-    ``moving`` before anything inside the layer can fail, and a marker that says so is over
-    another base whatever image it runs under (``over_another_base``), so the start under the
-    old image moves the layer again and ends on the same path. Where a move never began -- the
-    lock, which is taken before any of this -- there is nothing to retry, and the old image
-    leaves the layer over the base it names with no move due.
+    layer is on back does not end it where the move had begun. ``_begin_move`` writes ``moving``
+    as the move's first step, and a marker that says so is over another base whatever image it
+    runs under (``over_another_base``), so the start under the old image moves the layer again
+    and ends on the same path. Four steps come before that marker, and a failure at any of them
+    leaves no marker at all: the lock, taken before any of this; the directories the move's
+    paths lead through, made again at the top of ``_move_layer``; the sweep of what a killed
+    start left at the move's own names; and the write of the marker itself, which is inside the
+    layer like every other write and is where a shut layer root ends the move. There is nothing
+    to retry then: the old image leaves the layer over the base it names with no move due, and
+    the hold ends at that start.
     """
     layer = Path(places.conda_meta).parent
     if places.base_prefix is None or not over_another_base(layer, identity):
@@ -1941,9 +1945,14 @@ def _move_layer(places: Places, layer: Path, base: Path, identity: str, revision
     # record claims (g6k's scripts, in crypto-base) buys no silence either: the loop above
     # passes over it because the RECORD put it in ``theirs``, so it is noted here. An entry a
     # Conda record of the layer's own already accounts for is left out, since the package it
-    # installed is noted by name (``_move_notes``) and one fact earns one note.
+    # installed is noted by name (``_move_notes``) and one fact earns one note. A link into the
+    # base is left out as the loop above leaves it out: nothing of the layer's own is there, and
+    # one that no longer resolves is unlinked by the sweep below, so a note that it stays would
+    # outlive the entry itself.
     for relative in sorted((pip & entries) - set(installed)):
-        if not _has_entry(base, layer, relative) and os.path.lexists(layer / relative):
+        target = layer / relative
+        linked = target.is_symlink() and os.readlink(target).startswith(f"{base}/")
+        if not _has_entry(base, layer, relative) and os.path.lexists(target) and not linked:
             claimed.append(relative)
 
     for relative in sorted(known.keys() - entries - theirs):

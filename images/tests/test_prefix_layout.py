@@ -1208,6 +1208,55 @@ def test_an_entry_a_record_in_the_layer_claims_too_stays_and_the_move_says_so(
     ]
 
 
+def test_an_entry_a_record_claims_as_a_link_into_the_base_is_swept_and_not_noted(
+    base: Path, tmp_path: Path
+) -> None:
+    """A note says an entry stays, so it is made only for an entry that is still there when the
+    move ends. Where the layer holds the entry as a link into a base path this image no longer
+    has, nothing of the layer's own is there: the dangling-base-link sweep unlinks it, and the
+    base's own file of that name is what runs afterwards. A note that it stays in place of this
+    image's file would be wrong in both halves, so the claimed entries are guarded as the
+    shadowing ones above them are.
+
+    Measured in containers (f10a1e64 to 0cf3c22b5 on a kept workspace volume, uid 1000, a
+    read-only root): a ``RECORD`` in the layer naming ``bin/bkz.py``, whose entry was a link to
+    a base path that does not exist, was noted as staying and was absent from the layer after
+    the move; the same for ``bin/bunzip2`` on minimal and ``bin/ESingular`` on crypto-base."""
+    from sandbox_science.worker import provisioning
+
+    own, layer, identity = _kept_pair(base, tmp_path / "dangling")
+    site = layer / "lib/python3.14/site-packages/mine-1.0.dist-info"
+    _write(site / "METADATA", "Metadata-Version: 2.1\nName: mine\nVersion: 1.0\n")
+    _write(site / "INSTALLER", "pip\n")
+    _write(site / "RECORD", "../../../bin/sympy-tool,sha256=x,1\nmine-1.0.dist-info/RECORD,,\n")
+    (layer / "bin/sympy-tool").unlink()
+    (layer / "bin/sympy-tool").symlink_to(own / "bin/no-such-file")
+    places = _places(own, layer)
+    assert provisioning.rebase_layer(places, identity, "rev-2") is True
+    move = provisioning.layer_move(places)
+    assert move is not None
+    assert move["notes"] == []
+    assert not os.path.lexists(layer / "bin/sympy-tool")
+    # A file of the layer's own at that path is what the note is for: it is there afterwards.
+    own, layer, identity = _kept_pair(base, tmp_path / "file")
+    site = layer / "lib/python3.14/site-packages/mine-1.0.dist-info"
+    _write(site / "METADATA", "Metadata-Version: 2.1\nName: mine\nVersion: 1.0\n")
+    _write(site / "INSTALLER", "pip\n")
+    _write(site / "RECORD", "../../../bin/sympy-tool,sha256=x,1\nmine-1.0.dist-info/RECORD,,\n")
+    mine = "#!/bin/sh\necho mine\n"
+    (layer / "bin/sympy-tool").unlink()
+    _write(layer / "bin/sympy-tool", mine)
+    places = _places(own, layer)
+    assert provisioning.rebase_layer(places, identity, "rev-2") is True
+    move = provisioning.layer_move(places)
+    assert move is not None
+    assert move["notes"] == [
+        "bin/sympy-tool, which a distribution installed in the layer claims, stays: this"
+        " image's own file of that name is not what runs"
+    ]
+    assert (layer / "bin/sympy-tool").read_text() == mine
+
+
 def test_a_patched_entry_of_a_package_this_image_has_unchanged_is_noted_as_lost(
     base: Path, tmp_path: Path
 ) -> None:
@@ -1662,15 +1711,16 @@ def test_a_shape_the_move_cannot_clear_holds_the_environment(
     assert json.loads((layer / layout.LAYER_MARKER).read_text())["identity"] == identity
 
 
-def test_the_image_the_layer_is_on_coming_back_does_not_let_go_of_a_held_layer(
+def test_the_image_coming_back_does_not_let_go_of_a_layer_whose_move_had_begun(
     base: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Putting the image the layer is on back is no way out of the hold, and nothing says it is
-    (docs/IMAGES.md, docs/WORKER.md, package_changes.hello). ``_begin_move`` writes ``moving``
-    in the marker before anything inside the layer can fail, and a marker that says so is over
+    """Putting the image the layer is on back is no way out of a hold whose move had begun, and
+    nothing says it is (docs/IMAGES.md, docs/WORKER.md, package_changes.hello). ``_begin_move``
+    writes ``moving`` in the marker as the move's first step, and a marker that says so is over
     another base whatever image it runs under, so the start under the old image works through
     the layer again and ends on the same path. Only clearing what the reason names ends it, and
-    then the start moves the layer onto the base it runs over, old or new.
+    then the start moves the layer onto the base it runs over, old or new. A move that failed
+    before that step leaves no marker, and the test below is that case.
 
     Measured the same way in containers (minimal f10a1e64 to 0cf3c22b5 and back, uid 1000, a
     read-only root): two further starts under the image the layer is on each ended
@@ -1704,6 +1754,64 @@ def test_the_image_the_layer_is_on_coming_back_does_not_let_go_of_a_held_layer(
     assert moved["base"] == old_identity
     assert json.loads((layer / layout.LAYER_MARKER).read_text())["identity"] == old_identity
     assert (layer / "bin/sympy-tool").read_text().endswith("# 1.14.0\n")
+
+
+@pytest.mark.parametrize("shape", ["the layer's own root", "conda-meta unreadable"])
+def test_a_move_that_failed_before_it_began_leaves_the_old_image_nothing_to_redo(
+    base: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    shape: str,
+) -> None:
+    """A move can also fail before it begins, inside the layer: these two shapes fail at the
+    leftovers sweep's ``scandir`` and at ``_begin_move``'s own marker write. No marker then says
+    a move began, so the layer is over the base it names, no move is due under the image it is
+    on, and the start there reports nothing: the prefix is as the worker recorded it, which is
+    what ends a ``workspace-prefix`` hold at the next hello (prefix_continuity.accept,
+    test_prefix_continuity.py). Clearing what the reason names is the remedy here as well, and
+    it is the one that works for either class.
+
+    Measured in containers on both profiles (f10a1e64 to 0cf3c22b5 on a kept workspace volume,
+    uid 1000, --cap-drop ALL, a read-only root, no network): the layer's root at 0o500 ended
+    with ``PermissionError ... '/opt/sandbox-science/.sandbox-science-layer'`` and conda-meta at
+    0o300 with ``PermissionError ... '/opt/sandbox-science/conda-meta'``, each with no ``moving``
+    in the marker, and three further starts under f10a1e64 reported no error with no move due and
+    the fingerprint the start before the rebuild read."""
+    from sandbox_science.worker import provisioning
+    from sandbox_science.worker.executor import rebase
+
+    layer, _ = _kept_layer_on_rebuilt_base(base, tmp_path)
+    old = tmp_path / "old-base"
+    old_identity = layout.base_identity(old)
+    state = provisioning.State(tmp_path / "state")
+    monkeypatch.setattr(sys, "prefix", str(layer))
+    before = provisioning.fingerprint(_places(old, layer))
+    shut = layer if shape == "the layer's own root" else layer / "conda-meta"
+    shut.chmod(0o500 if shape == "the layer's own root" else 0o300)
+    try:
+        held = rebase(_places(base, layer), state)
+        assert held is not None
+        reason = str(held["error"])
+        assert "the layer stays over its old base" in capsys.readouterr().err
+        # The path the move could not use, and no marker: the move never got that far.
+        named = layer / layout.LAYER_MARKER if shut is layer else layer / "conda-meta"
+        assert reason.endswith(f"'{named}'"), reason
+        assert "moving" not in json.loads((layer / layout.LAYER_MARKER).read_text())
+        # The image the layer is on comes back. Nothing is due, nothing is reported, and the
+        # layer reads as it did before the rebuild, so the worker's hold ends by itself.
+        assert provisioning.over_another_base(layer, old_identity) is False
+        for _ in range(3):
+            assert rebase(_places(old, layer), state) is None
+        assert capsys.readouterr().err == ""
+        assert provisioning.fingerprint(_places(old, layer)) == before
+    finally:
+        shut.chmod(0o755)
+    # And clearing what the reason names moves the layer onto the base it runs over.
+    moved = rebase(_places(base, layer), state)
+    assert moved is not None
+    assert "error" not in moved
+    assert "moving" not in json.loads((layer / layout.LAYER_MARKER).read_text())
 
 
 def test_making_a_directory_for_the_move_touches_nothing_at_or_above_the_layer(

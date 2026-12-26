@@ -378,17 +378,24 @@ def test_a_layer_that_could_not_be_moved_is_logged_and_held_until_a_start_moves_
         worker.store.close()
 
 
-def test_a_held_layer_is_not_let_go_when_the_image_it_is_on_comes_back(tmp_path: Path):
-    """Putting the image the layer is on back does not end this hold. A move that failed inside
-    the layer has already written ``"moving"`` in the marker, so the start under the old image
-    finds a move due all the same, works through the layer again and ends on the same path: it
-    reports a failure again and the environment stays held. Clearing what the logged reason
-    names is the way out, and the start that moves the layer ends the hold against the packages
-    there are, whichever base it moved onto.
+def test_a_held_layer_is_let_go_by_the_image_it_is_on_only_where_no_move_had_begun(
+    tmp_path: Path,
+):
+    """Whether putting the image the layer is on back ends this hold turns on one thing: whether
+    the move had begun. A move that failed inside the layer after ``_begin_move`` has written
+    ``"moving"`` in the marker, so the start under the old image finds a move due all the same,
+    works through the layer again and ends on the same path: it reports a failure again and the
+    environment stays held. A move that failed before that step wrote no marker, so no move is
+    due under that image, the start reports nothing and the prefix is the one the worker
+    recorded, which ends the hold here. Clearing what the logged reason names is the way out of
+    either, and the start that moves the layer ends the hold against the packages there are,
+    whichever base it moved onto.
 
-    The errors here are the ones a real rollback reports (containers, minimal f10a1e64 to
-    0cf3c22b5 and back, the layer's ``conda-meta`` at 0o500);
-    images/tests/test_prefix_layout.py drives that rollback through ``executor.rebase``."""
+    The errors are the ones real rollbacks report (containers, minimal and crypto-base, f10a1e64
+    to 0cf3c22b5 and back, uid 1000 and a read-only root: the layer's ``conda-meta`` at 0o500,
+    which fails writing a record and leaves ``moving``, and its own root at 0o500, which fails at
+    the marker write and leaves none); images/tests/test_prefix_layout.py drives both through
+    ``executor.rebase``."""
     worker = Worker(tmp_path)
     try:
         worker.hello(description(LAYER_A, seeded=SEEDED, base=SEEDED), LAYER_A)
@@ -426,6 +433,30 @@ def test_a_held_layer_is_not_let_go_when_the_image_it_is_on_comes_back(tmp_path:
         )
         assert worker.store.package_status("env") is None
         assert (worker.revision().revision, worker.revision().fingerprint) == (1, settled)
+    finally:
+        worker.store.close()
+    # The other class: the move failed before it began, so the layer is over the base it names
+    # and the start under that image has nothing to redo. It reports no move at all, the prefix
+    # is the one of the last revision, and the hold ends there.
+    root = tmp_path / "before-it-began"
+    root.mkdir()
+    worker = Worker(root)
+    try:
+        worker.hello(description(LAYER_A, seeded=SEEDED, base=SEEDED), LAYER_A)
+        rebuilt = "1" * 16 + REBUILT[:16]
+        worker.hello(
+            description(rebuilt, seeded=SEEDED, base=REBUILT),
+            rebuilt,
+            NEXT,
+            layer_rebase={
+                "error": "[Errno 13] Permission denied:"
+                " '/opt/sandbox-science/.sandbox-science-layer'"
+            },
+        )
+        assert worker.store.package_status("env") == ("needs_recovery", "workspace-prefix", 0)
+        worker.hello(description(LAYER_A, seeded=SEEDED, base=SEEDED), LAYER_A, NEXT)
+        assert worker.store.package_status("env") is None
+        assert (worker.revision().revision, worker.revision().fingerprint) == (0, LAYER_A)
     finally:
         worker.store.close()
 
